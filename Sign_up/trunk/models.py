@@ -59,6 +59,8 @@ class Person(BaseModel):
     email = models.CharField('邮箱',max_length=128, blank=True, null=True)
     gender = models.CharField('性别', max_length=16, blank=True, null=True)
     dob = models.CharField('出生日期',max_length=128, blank=True, null=True)
+    event = models.ForeignKey('Event', on_delete=models.CASCADE, verbose_name='比赛', related_name='persons')
+    identity = models.CharField('身份', max_length=20)
 
     class Meta:
         db_table = 'person'
@@ -96,6 +98,8 @@ class Event(BaseModel):
     event_location = models.CharField('比赛地点', max_length=255)
     event_description = models.TextField('比赛介绍')
     status = models.CharField('状态', max_length=16, default="草稿")  # 草稿、发布、进行中、结束、暂停、取消、审核中、审核通过、审核驳回、锁定
+    payment_code=models.TextField('收款码图片', blank=True, null=True)
+    image_url=models.TextField('图片地址', blank=True, null=True)
     is_carousel=models.BooleanField('是否轮播', default=False)
     is_home=models.BooleanField('是否首页', default=False)
 
@@ -124,7 +128,7 @@ class EventPersonRule(BaseModel):
     PERSON_FIELD_CHOICES = [('name', '姓名'), ('id_number', '身份证号'), ('phone_number', '手机号'), ('email', '邮箱'),
                             ('gender', '性别'), ('dob', '出生日期'), ]
     event = models.ForeignKey('Event', on_delete=models.CASCADE, verbose_name='比赛', related_name='person_rules')
-    category = models.ForeignKey(EventCategory, on_delete=models.CASCADE, verbose_name='分类', related_name='person_rules')
+    # category = models.ForeignKey(EventCategory, on_delete=models.CASCADE, verbose_name='分类', related_name='person_rules')
     # 核心规则字段
     required_identity = models.CharField('必须的身份', max_length=32, choices=IDENTITY_CHOICES)
     field_type_config = models.JSONField('字段填写类型配置',
@@ -169,9 +173,10 @@ class EventSubItem(BaseModel):
     description = models.TextField('子项目介绍', blank=True, null=True)
     limit_start_time = models.DateTimeField('限制开始时间', blank=True, null=True)
     limit_end_time = models.DateTimeField('限制结束时间', blank=True, null=True)
-    limit_num = models.IntegerField('限制人数',default=-1)
+    limit_num = models.IntegerField('限制最大人数',default=-1)
+    limit_min_num=models.IntegerField('限制最小人数',default=-1)
     limit_gender = models.CharField('限制性别', max_length=16,blank=True, null=True,
-                                    choices=[('男', '男'), ('女', '女'), ('男女', '男女')], default='男女')
+                                    choices=[('男', '男'), ('女', '女'), ('男女', '男女')])
 
     class Meta:
         db_table = 'event_subitem'
@@ -185,6 +190,7 @@ class Registration(BaseModel):
     status = models.CharField('报名状态', max_length=16,
                               choices=[('草稿', '草稿'), ('待审核', '待审核'),
                                        ('已驳回', '已驳回'), ('已通过', '已通过'), ('已锁定', '已锁定')])
+    cost_img=models.TextField('缴费凭证', blank=True, null=True)
 
     class Meta:
         db_table = 'registration'
@@ -199,7 +205,7 @@ class RegistrationDetail(BaseModel):
     group = models.ForeignKey(EventGroup, on_delete=models.CASCADE, verbose_name='比赛分组-甲组、乙组、丙组')
     item = models.ForeignKey(EventItem, on_delete=models.CASCADE,
                              verbose_name='比赛项目-田径、篮球、足球、网球、羽毛球、乒乓球、其他', blank=True, null=True)
-    is_existence=models.BooleanField('是否存在', default=True)
+    is_existence=models.BooleanField('是否存在子类', default=True)
     team_name = models.CharField('队伍名称', max_length=255)
     team_logo = models.CharField('队徽', max_length=255, blank=True, null=True)
 
@@ -213,6 +219,8 @@ class RegistrationSelectItem(BaseModel):
     registration = models.ForeignKey(RegistrationDetail, on_delete=models.CASCADE, verbose_name='报名基础信息-队伍')
     subitem = models.ForeignKey(EventSubItem, on_delete=models.CASCADE, verbose_name='比赛子项目-田径（400米）',
                                 blank=True, null=True)
+    audio=models.TextField('音频文件', blank=True, null=True)
+    audio_name=models.CharField('音频文件名称', max_length=255, blank=True, null=True)
 
     class Meta:
         db_table = 'registration_select_item'
@@ -222,10 +230,9 @@ class RegistrationSelectItem(BaseModel):
 class EventPerson(BaseModel):
     user = models.ForeignKey(UserInfo, on_delete=models.CASCADE, verbose_name='提交用户')
     event = models.ForeignKey(Event, on_delete=models.CASCADE, verbose_name='比赛')
-    category = models.ForeignKey(EventCategory, on_delete=models.CASCADE, verbose_name='分类')
     person = models.ForeignKey(Person, on_delete=models.CASCADE, verbose_name='人员')
-    reg_item = models.ForeignKey(RegistrationDetail, on_delete=models.CASCADE,
-                                 verbose_name='外键-报名队伍与比赛与项目关联表')
+    reg = models.ForeignKey(Registration, on_delete=models.CASCADE,
+                                 verbose_name='外键-比赛主表关联表')
     identity = models.CharField('身份', max_length=11)
     class Meta:
         db_table = 'EventPerson'
@@ -244,7 +251,6 @@ class RegistrationSelectItemAthlete(BaseModel):
         db_table = 'RegistrationSelectItemAthlete'
         verbose_name = '比赛运动员关联表'
         verbose_name_plural = verbose_name
-
 #用户比赛收藏
 class UserEventCollection(BaseModel):
     user = models.ForeignKey(UserInfo, on_delete=models.CASCADE, verbose_name='用户')
@@ -252,6 +258,16 @@ class UserEventCollection(BaseModel):
     class Meta:
         db_table = 'user_event_collection'
         verbose_name = '用户比赛收藏'
+        verbose_name_plural = verbose_name
+
+#比赛密钥
+class EventKey(BaseModel):
+    event = models.ForeignKey(Event, on_delete=models.CASCADE, verbose_name='比赛')
+    key = models.CharField('密钥', max_length=255)
+    end_time = models.DateTimeField('截止时间')
+    class Meta:
+        db_table = 'event_key'
+        verbose_name = '比赛密钥'
         verbose_name_plural = verbose_name
 
 

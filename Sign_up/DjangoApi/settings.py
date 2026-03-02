@@ -84,15 +84,31 @@ WSGI_APPLICATION = 'DjangoApi.wsgi.application'
 # https://docs.djangoproject.com/en/4.0/ref/settings/#databases
 
 
+# DATABASES = {
+#     # 腾讯云数据库rxt
+#     'default': {
+#         'ENGINE': 'django.db.backends.mysql',
+#         'NAME': 'sport_baoming',
+#         'USER': 'xckj',
+#         'PASSWORD': '123.com.cn',
+#         'HOST': 'sh-cynosdbmysql-grp-mqf5vcce.sql.tencentcdb.com',
+#         'PORT': '20490',
+#         'OPTIONS': {
+#             "init_command": "SET sql_mode='STRICT_TRANS_TABLES'",
+#             'charset': 'utf8mb4',
+#             'use_unicode': True,
+#         }
+#     }
+# }
+
 DATABASES = {
-    # 腾讯云数据库rxt
-    'default': {
+     'default': {
         'ENGINE': 'django.db.backends.mysql',
         'NAME': 'sport_baoming',
-        'USER': 'xckj',
-        'PASSWORD': '123.com.cn',
-        'HOST': 'sh-cynosdbmysql-grp-mqf5vcce.sql.tencentcdb.com',
-        'PORT': '20490',
+        'USER': 'xxkz',
+        'PASSWORD': '123asd.A',
+        'HOST': 'sh-cynosdbmysql-grp-n4pnmsmq.sql.tencentcdb.com',
+        'PORT': '22295',
         'OPTIONS': {
             "init_command": "SET sql_mode='STRICT_TRANS_TABLES'",
             'charset': 'utf8mb4',

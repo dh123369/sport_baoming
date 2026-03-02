@@ -10,6 +10,8 @@ urlpatterns = [
     path('user/login/', views.UserLogin.as_view()),
     #用户修改用户信息
     path('user/info/', views.UserInfoApi.as_view()),
+    #用户信息修改（all）
+    path('user/info/all/', views.UserInfoAllApi.as_view()),
     # token换取用户信息
     path('TokenApi/', views.UserInfoApiByToken.as_view()),
     # ================= 首页 =================
@@ -62,10 +64,12 @@ urlpatterns = [
     path('registration/team/rule/', views.RegistrationTeamPersonAPIView.as_view()),
     #校验报名身份信息的合规性
     path('registration/team/rule/verify/', views.TeamPersonComplianceCheckAPIView.as_view()),
-    #子项目管理
-    path('registration/subitem/', views.TeamSubItemCRUDApiView.as_view()),
-    #请求对应队伍已报名的子项目列表
-    path('registration/team/subitem/', views.TeamSubItemListAPIView.as_view()),
+    # #子项目管理
+    # path('registration/subitem/', views.TeamSubItemCRUDApiView.as_view()),
+    #子项目提交相关音频文件
+    path('RegistrationSelectItemApi/', views.TeamSubItemAudioAPIView.as_view()),
+    # #请求对应队伍已报名的子项目列表
+    # path('registration/team/subitem/', views.TeamSubItemListAPIView.as_view()),
     #队伍-子项目人员管理
     path('registration/team/subitem/person/', views.TeamSubItemPersonAPIView.as_view()),
     #报名最终校验接口
@@ -82,16 +86,34 @@ urlpatterns = [
     path('UserCollectionAPI/', views.UserCollectionAPIView.as_view()),
     #用户获奖记录获取
     path('UserAwardAPI/', views.UserAwardedAPIView.as_view()),
+    #检查单个子项目报名规则
+    path('RegistrationSubItemRuleVerifyAPI/', views.CheckSingleSubItemAPIView.as_view()),
+    #批量检查子项目报名规则
+    path('CheckBatchSubItemAPI/', views.CheckBatchSubItemAPIView.as_view()),
     # ================= 比赛报名创建---创建领队、教练、等信息-单独接口() =================
     path('person/create/', views.PersonCreateAPIView.as_view()),
     #人员库CRUD
     path('person/', views.PersonAPIView.as_view()),
-
-
-    #报名回执单批量发送
-    path('SendReceiptsApi/', views.SendReceiptsView.as_view()),
-
-
+    #根据报名记录ID请求人员列表（分页），人员人数
+    path('person/list/', views.PersonListByRegistrationIdView.as_view()),
+    #根据子项目id请求人员列表
+    path('person/subitem/', views.PersonListBySubItemIdView.as_view()),
+    #队伍-子项目人员管理(新）
+    path('registration/team/subitem/person/new/', views.TeamSubItemPersonNewAPIView.as_view()),
+    #统计用户报名收费
+    path('UserRegistrationChargeAPI/', views.UserRegistrationChargeAPIView.as_view()),
+    #上传缴费凭证
+    path('UserRegistrationReceiptsAPI/', views.UserRegistrationReceiptsAPIView.as_view()),
+    #密钥管理
+    path('RegistrationSecretAPI/', views.RegistrationSecretAPIView.as_view()),
+    #密钥换取用户token和比赛id
+    path('RegistrationSecretGetTokenAPI/', views.RegistrationSecretTokenAPIView.as_view()),
+    #比赛数据汇总
+    path('RegistrationSummaryAPI/', views.RegistrationSummaryAPIView.as_view()),
+    #根据记录id获取对应报名记录的人员配置信息，报名基础信息，项目列表（以及对应的人员列表），缴费费用，缴费图片
+    path('RegistrationDetailAPI/', views.RegistrationDetailView.as_view()),
+    #修改图片（群聊的）
+    path('EventImageUpdateAPI/', views.EventImageUpdateAPIView.as_view()),
 ]
 
 router = DefaultRouter()

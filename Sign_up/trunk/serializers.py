@@ -1,9 +1,11 @@
+import re
+
 from django_redis import get_redis_connection
 from rest_framework import serializers
 
 from . import models
 from .models import EventSubItem, EventItem, Event, EventCategory, EventGroup, EventPersonRule, Registration, \
-    RegistrationSelectItem, RegistrationDetail, Person, EventPerson
+    RegistrationSelectItem, RegistrationDetail, Person, EventPerson, UserPerson
 
 
 # UserInfo认证序列化器
@@ -182,14 +184,31 @@ class EventSubItemSerializer(serializers.ModelSerializer):
         # 1. 验证开始/结束时间必须成对出现
         start_time = data.get('limit_start_time')
         end_time = data.get('limit_end_time')
+        if (start_time and not end_time) or (end_time and not start_time):
+            raise serializers.ValidationError("限制开始时间和结束时间必须成对填写")
 
         # 2. 验证结束时间大于开始时间（仅当两个时间都填写时）
         if start_time and end_time and end_time < start_time:
             raise serializers.ValidationError("限制结束时间必须晚于开始时间")
 
-        # 3. 验证人数限制非负
-        if data.get('limit_num', 0) < -1:
-            raise serializers.ValidationError("限制人数不能为负数")
+        # 3. 验证最大人数限制非负（除了-1）
+        limit_num = data.get('limit_num', -1)
+        if limit_num < -1:
+            raise serializers.ValidationError("限制最大人数不能小于-1（-1代表无限制）")
+
+        # 4. 验证最小人数限制核心规则
+        limit_min_num = data.get('limit_min_num', -1)
+        # 4.1 先校验最小人数不能小于-1（避免无效值如-2）
+        if limit_min_num < -1:
+            raise serializers.ValidationError("限制最小人数不能小于-1（-1代表无限制）")
+        # 4.2 最小人数有限制时（≠-1）的校验
+        if limit_min_num != -1:
+            # 4.2.1 最大人数无限制时，设置最小人数无意义
+            if limit_num == -1:
+                raise serializers.ValidationError("设置最小人数限制时，必须同时设置有效的最大人数（limit_num不能为-1）")
+            # 4.2.2 最小人数必须小于最大人数
+            if limit_min_num >= limit_num:
+                raise serializers.ValidationError(f"限制最小人数（{limit_min_num}）必须小于限制最大人数（{limit_num}）")
 
         return data
 
@@ -219,19 +238,35 @@ class EventSubItemCreateSerializer(serializers.ModelSerializer):
             'subitem_name', 'description', 'limit_start_time',
             'limit_end_time', 'limit_num', 'limit_gender'
         ]
+
     def validate(self, data):
         """自定义验证：时间逻辑、人数限制"""
         # 1. 验证开始/结束时间必须成对出现
         start_time = data.get('limit_start_time')
         end_time = data.get('limit_end_time')
+        if (start_time and not end_time) or (end_time and not start_time):
+            raise serializers.ValidationError("限制开始时间和结束时间必须成对填写")
         # 2. 验证结束时间大于开始时间（仅当两个时间都填写时）
-        if start_time and end_time and end_time <= start_time:
+        if start_time and end_time and end_time < start_time:
             raise serializers.ValidationError("限制结束时间必须晚于开始时间")
+        # 3. 验证最大人数限制非负（除了-1）
+        limit_num = data.get('limit_num', -1)
+        if limit_num < -1:
+            raise serializers.ValidationError("限制最大人数不能小于-1（-1代表无限制）")
 
-        # 3. 验证人数限制非负
-        if data.get('limit_num', 0) < -1:
-            raise serializers.ValidationError("限制人数不能为负数")
-
+        # 4. 验证最小人数限制核心规则
+        limit_min_num = data.get('limit_min_num', -1)
+        # 4.1 先校验最小人数不能小于-1（避免无效值如-2）
+        if limit_min_num < -1:
+            raise serializers.ValidationError("限制最小人数不能小于-1（-1代表无限制）")
+        # 4.2 最小人数有限制时（≠-1）的校验
+        if limit_min_num != -1:
+            # 4.2.1 最大人数无限制时，设置最小人数无意义
+            if limit_num == -1:
+                raise serializers.ValidationError("设置最小人数限制时，必须同时设置有效的最大人数（limit_num不能为-1）")
+            # 4.2.2 最小人数必须小于最大人数
+            if limit_min_num >= limit_num:
+                raise serializers.ValidationError(f"限制最小人数（{limit_min_num}）必须小于限制最大人数（{limit_num}）")
         return data
 # 比赛项目信息联合创建序列化器
 class EventItemCreateSerializer(serializers.ModelSerializer):
@@ -330,10 +365,7 @@ class EventGroupGetSerializer(serializers.ModelSerializer):
 class PersonSerializer(serializers.ModelSerializer):
     class Meta:
         model = models.Person
-        fields = [
-            'id', 'name', 'id_number', 'phone_number',
-            'email', 'gender', 'dob'
-        ]
+        fields = "__all__"
 
 # 比赛报名信息获取第四步---获取当前账号管理的人员信息（序列化器）
 class UserPersonSerializer(serializers.ModelSerializer):
@@ -465,142 +497,191 @@ class RegistrationSubItemSerializer(serializers.ModelSerializer):
 
 #队伍人员报名信息
 class TeamAddPersonSerializer(serializers.Serializer):
-    """队伍添加运动员的序列化器 - 修改后版本【新增人数规则校验】
-    前端仅传：人员信息 + RegistrationDetail主键id + identity
-    event/category 从RegistrationDetail中自动获取，无需前端传递
-    新增：校验比赛分类的人员身份数量限制规则
-    """
-    # ------ 人员表 Person 字段（前端传入的人员信息） ------
-    name = serializers.CharField(max_length=128, label="姓名", required=True)
+    """队伍添加运动员的序列化器 - 强制保证Person和EventPerson的identity一致"""
+    # ------ 人员表 Person 字段 ------
+    name = serializers.CharField(max_length=128, label="姓名", required=False, allow_blank=True,)
     id_number = serializers.CharField(max_length=18, label="身份证号", required=False, allow_blank=True,
                                       allow_null=True)
-    phone_number = serializers.CharField(max_length=11, label="手机号", required=False, allow_blank=True,
+    phone_number = serializers.CharField(label="手机号", required=False, allow_blank=True,
                                          allow_null=True)
-    email = serializers.CharField(max_length=128,label="邮箱", required=False, allow_blank=True, allow_null=True)
-    gender = serializers.CharField(max_length=128, label="性别", required=False, allow_blank=True, allow_null=True)
-    dob = serializers.CharField(max_length=128, label="出生日期", required=False, allow_blank=True, allow_null=True)
-    # ------ 关联外键字段【仅保留这2个】 ------
-    reg_item = serializers.IntegerField(label="队伍报名记录ID(RegistrationDetail主键)", required=True)
+    email = serializers.CharField(max_length=128, label="邮箱", required=False, allow_blank=True, allow_null=True)
+    gender = serializers.CharField(max_length=16, label="性别", required=False, allow_blank=True, allow_null=True)
+    dob = serializers.CharField(max_length=32, label="出生日期", required=False, allow_blank=True, allow_null=True)
+    # ------ 关联字段 ------
+    reg_id = serializers.IntegerField(label="报名主记录ID", required=True)
     identity = serializers.CharField(max_length=11, label="人员身份", required=True)
+
     def validate(self, attrs):
-        """
-        核心校验逻辑-完整版：
-        1. 仅接收 reg_item 一个关联id，自动提取 event/category
-        2. 校验通过后，把提取到的 event/category 追加到attrs，供视图层使用
-        3. ✅【新增核心】根据比赛+分类+身份，校验报名规则的人数限制
-        """
-        # 1. 获取当前登录用户 & 前端传入的核心参数
+        """核心校验逻辑（修复赛事联系人校验漏洞）"""
+        # 1. 登录校验
         request = self.context.get("request")
         current_user = request.user
-        reg_item_id = attrs.get("reg_item")
-        # 获取前端传入的人员身份
-        current_identity = attrs.get("identity")
 
-        # 2. 基础校验：用户是否登录
-        if not current_user:
-            raise serializers.ValidationError({"code": 499, "msg": "请先登录后再操作"})
-
-        # 3. 核心校验：查询RegistrationDetail对象，获取队伍信息 + 自动提取event/category
+        # 2. 报名主表校验
+        reg_id = attrs.get("reg_id")
         try:
-            reg_detail = RegistrationDetail.objects.get(id=reg_item_id)
-        except RegistrationDetail.DoesNotExist:
-            raise serializers.ValidationError({"code": 400, "msg": "该队伍报名记录不存在"})
+            reg_main = Registration.objects.get(id=reg_id, submitted_by=current_user, is_deleted=False)
+        except Registration.DoesNotExist:
+            raise serializers.ValidationError({"code": 404, "msg": "报名主记录不存在或无操作权限"})
+        attrs['reg_main'] = reg_main
 
-        # 4. 权限校验：当前用户只能操作自己的队伍
-        if reg_detail.user != current_user:
-            raise serializers.ValidationError({"code": 403, "msg": "无权限操作该队伍的人员信息"})
+        # 3. 身份格式校验（避免空/非法字符）
+        identity = attrs.get("identity", "").strip()
+        if not identity:
+            raise serializers.ValidationError({"code": 400, "msg": "人员身份不能为空"})
+        attrs['identity'] = identity
 
-        # ✅【重点修改】从RegistrationDetail中自动获取 event 和 category 并追加到attrs中
-        attrs['event'] = reg_detail.event
-        attrs['category'] = reg_detail.category
+        # ========== 核心修复：赛事联系人 姓名+手机号强制必填 ==========
+        if identity == "赛事联系人":
+            # 姓名校验：严格判断空字符串/全空格
+            name = attrs.get("name", "").strip()
+            if not name:
+                raise serializers.ValidationError({"code": 400,"type": '姓名', "msg": "赛事联系人姓名不能为空（不能为空白）"})
 
-        # ============ ✅✅✅ 新增核心校验：比赛分类规则-人数限制校验 ✅✅✅ ============
-        # 核心逻辑：查询【当前比赛+当前分类】下 启用的、匹配当前身份 的报名规则
-        person_rule = EventPersonRule.objects.filter(
-            event=reg_detail.event,  # 匹配队伍绑定的比赛
-            category=reg_detail.category,  # 匹配队伍绑定的分类
-            required_identity=current_identity,  # 精准匹配前端传入的人员身份
-            is_enabled=True  # 只校验【启用中】的规则
-        ).first()
+            # 手机号校验：严格拦截空字符串/None/全空格
+            phone = attrs.get("phone_number", "").strip()
+            if not phone:
+                raise serializers.ValidationError({"code": 400,"type": '手机号', "msg": "赛事联系人手机号不能为空"})
 
-        # 如果查询到了对应的规则，开始校验人数限制
-        if person_rule:
-            limit_count = person_rule.limit_count
-            # 规则：limit_count>0 表示有数量限制；limit_count=0 表示不限制人数
-            if limit_count > 0:
-                # 查询【当前队伍】下，该身份已经添加的人员数量
-                exist_person_num = EventPerson.objects.filter(
-                    reg_item=reg_detail,  # 只查当前队伍的人员
-                    identity=current_identity  # 只查当前身份的人员
-                ).count()
+            # 手机号格式校验（11位以1开头）
+            phone_pattern = r'^1[3-9]\d{9}$'
+            if not re.match(phone_pattern, phone):
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type": '手机号',
+                    "msg": "赛事联系人手机号格式无效，请输入11位以1开头的有效手机号（如13800138000）"
+                })
 
-                # 校验：已添加人数 >= 限制数量 → 抛出异常，禁止新增
-                if exist_person_num >= limit_count:
-                    raise serializers.ValidationError({
-                        "code": 400,
-                        "msg": f"该身份【{current_identity}】在本队伍的添加数量已达上限！最多可添加{limit_count}人，当前已添加{exist_person_num}人"
-                    })
 
-        # 5. 原有保留：手机号格式简易校验
-        phone = attrs.get("phone_number")
-        if phone and len(phone) != 11:
-            raise serializers.ValidationError({"code": 400, "msg": "手机号格式错误，必须为11位数字"})
+            email = attrs.get("email", "").strip()
+            if not email:
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type": '邮箱',
+                    "msg": "赛事联系人邮箱不能为空"
+                })
+            # ---------- 新增：赛事联系人邮箱 格式合法性校验 ----------
+            # 通用邮箱正则：适配 字母/数字/下划线@域名.后缀 规则，支持多级域名（如xxx@xx.com.cn）
+            email_pattern = r'^[a-zA-Z0-9_.-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.[a-zA-Z0-9]{2,6}$'
+            if not re.match(email_pattern, email):
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type":'邮箱',
+                    "msg": "赛事联系人邮箱格式无效，请输入有效邮箱（如xxx@163.com、xxx@company.com.cn）"
+                })
 
-        # 校验通过，返回包含【自动追加的event/category】的参数
         return attrs
-# 队伍人员列表查询 - 只读序列化器，返回人员完整信息
+
+
+# 人员列表查询序列化器（无需修改）
 class TeamPersonListSerializer(serializers.ModelSerializer):
-    """队伍人员列表查询 - 只读序列化器，返回人员完整信息"""
-    # 补充返回人员关联的身份信息（从EventPerson表中获取）
     identity = serializers.CharField(source='eventperson.identity', read_only=True)
-    # 人员主键ID
     person_id = serializers.IntegerField(source='id', read_only=True)
 
     class Meta:
         model = Person
-        fields = [
-            'person_id', 'name', 'id_number', 'phone_number',
-            'email', 'gender', 'dob', 'identity'
-        ]
-        read_only_fields = fields  # 全字段只读，只做数据展示
+        fields = ['person_id', 'name', 'id_number', 'phone_number', 'email', 'gender', 'dob', 'identity']
+        read_only_fields = fields
 
-# ========== 序列化器2：队伍人员信息 修改序列化器 ==========
+
+# 人员修改序列化器（强化identity同步）
 class TeamPersonUpdateSerializer(serializers.Serializer):
-    name=serializers.CharField(max_length=128, label="姓名",required=False)
-    id_number = serializers.CharField(max_length=18, required=False, allow_blank=True, allow_null=True,
-                                      label="身份证号")
-    phone_number = serializers.CharField(max_length=11, required=False, allow_blank=True, allow_null=True,
-                                         label="手机号")
-    gender = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True, label="性别")
+    name = serializers.CharField(max_length=128, label="姓名",required=False, allow_blank=True)
+    id_number = serializers.CharField(max_length=18, label="身份证号", required=False, allow_blank=True,
+                                      allow_null=True)
+    phone_number = serializers.CharField(label="手机号", required=False, allow_blank=True,
+                                         allow_null=True)
+    gender = serializers.CharField(max_length=16, label="性别", required=False, allow_blank=True, allow_null=True)
     email = serializers.CharField(max_length=128, label="邮箱", required=False, allow_blank=True, allow_null=True)
-    dob = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True, label="出生日期")
+    dob = serializers.CharField(max_length=32, label="出生日期", required=False, allow_blank=True, allow_null=True)
+    identity = serializers.CharField(max_length=11, label="人员身份", required=False)  # 支持修改身份
+
+    def validate_identity(self, value):
+        """单独校验identity：非空、去空格"""
+        if value is not None:
+            value = value.strip()
+            if not value:
+                raise serializers.ValidationError({"code": 400, "msg": "人员身份不能为空"})
+        return value
+
+    def validate(self, attrs):
+        """全局校验：强制触发，严格校验赛事联系人必填项"""
+        # 1. 强制校验instance存在（防止空实例）
+        if not self.instance:
+            raise serializers.ValidationError({"code": 400, "msg": "待修改的人员对象不存在"})
+        person_obj = self.instance
+
+        # 2. 严格获取final_identity（去重空格+强制转字符串+兜底）
+        new_identity = attrs.get("identity", "")
+        old_identity = getattr(person_obj, "identity", "")
+        # 统一转字符串+去空格，彻底避免空格/None问题
+        final_identity = str(new_identity).strip() or str(old_identity).strip()
+        # 4. 赛事联系人 强制校验（无论身份是否修改）
+        if final_identity == "赛事联系人":
+            # ===== 姓名校验：极致严格 =====
+            new_name = attrs.get("name", "")
+            old_name = getattr(person_obj, "name", "")
+            real_name = str(new_name).strip() or str(old_name).strip()
+            if not real_name:
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type":'姓名',
+                    "msg": "赛事联系人姓名不能为空（不能为空白/None）"
+                })
+
+            # ===== 手机号校验：极致严格 =====
+            new_phone = attrs.get("phone_number", "")
+            old_phone = getattr(person_obj, "phone_number", "")
+            real_phone = str(new_phone).strip() or str(old_phone).strip()
+            # 空值拦截
+            if not real_phone:
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type": '手机号',
+                    "msg": "赛事联系人手机号不能为空（不能为空白/None）"
+                })
+            phone_pattern = r'^1[3-9]\d{9}$'
+            if not re.match(phone_pattern, real_phone):
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type": '手机号',
+                    "msg": "赛事联系人手机号格式无效，请输入11位有效手机号（如13800138000）"
+                })
+
+            email = attrs.get("email", "").strip()
+            if not email:
+                raise serializers.ValidationError({"code": 400,"type": '邮箱', "msg": "赛事联系人邮箱不能为空"})
+            # ---------- 新增：赛事联系人邮箱 格式合法性校验 ----------
+            # 通用邮箱正则：适配 字母/数字/下划线@域名.后缀 规则，支持多级域名（如xxx@xx.com.cn）
+            email_pattern = r'^[a-zA-Z0-9_.-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*\.[a-zA-Z0-9]{2,6}$'
+            if not re.match(email_pattern, email):
+                raise serializers.ValidationError({
+                    "code": 400,
+                    "type": '邮箱',
+                    "msg": "赛事联系人邮箱格式无效，请输入有效邮箱（如xxx@163.com、xxx@company.com.cn）"
+                })
+
+        return attrs
 
     def update(self, instance, validated_data):
-        """
-        实现序列化器的更新方法，支持【部分字段修改】
-        instance: 要修改的Person模型对象
-        validated_data: 校验通过后的前端传入的修改参数
-        逻辑：前端传了哪些字段就修改哪些，没传的字段保留原值，完美适配需求
-        """
-        # 遍历校验后的参数，逐个赋值修改，未传的字段不处理，保留原有值
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        # 保存修改到数据库
+        """实现update方法，确保字段正确更新"""
+        # 遍历所有可更新字段
+        for field in ['name', 'id_number', 'phone_number', 'gender', 'email', 'dob', 'identity']:
+            if field in validated_data:
+                setattr(instance, field, validated_data[field])
         instance.save()
-        # 返回修改后的对象
         return instance
-
 #报名人员合规性校验 - 前端入参序列化器（标准DRF写法）
 class PersonCheckSerializer(serializers.Serializer):
-    """报名人员合规性校验-前端传参序列化器"""
-    # 必传：报名队伍ID (对应你的RegistrationDetail.id)
-    registration_detail_id = serializers.IntegerField(
-        label="报名队伍ID",
+    """报名人员合规性校验-前端传参序列化器（适配报名记录ID）"""
+    # 必传：报名记录ID (对应Registration.id)
+    registration_id = serializers.IntegerField(
+        label="报名记录ID",
         required=True,
         error_messages={
-            "required": "报名队伍ID为必填项",
-            "invalid": "报名队伍ID必须为有效整数",
-            "blank": "报名队伍ID不能为空"
+            "required": "报名记录ID为必填项",
+            "invalid": "报名记录ID必须为有效整数",
+            "blank": "报名记录ID不能为空"
         }
     )
     # 可选：人员身份 不传=全校验 / 传=只校验该身份
@@ -629,4 +710,76 @@ class PersonLibrarySerializer(serializers.ModelSerializer):
         model = Person
         fields = "__all__"
 
-#
+
+class PersonCreateSerializer(serializers.ModelSerializer):
+    """人员添加序列化器（仅返回第一个重复记录信息）"""
+    name = serializers.CharField(required=True, max_length=128, label='姓名')
+    dob = serializers.CharField(required=True, max_length=128, label='出生日期')
+    gender = serializers.CharField(required=True, max_length=16, label='性别')
+    identity = serializers.CharField(required=True, max_length=20, label='身份')
+
+    class Meta:
+        model = Person
+        fields = ['name', 'dob', 'gender', 'identity', 'id_number', 'phone_number', 'email']
+
+    def validate(self, attrs):
+        event = self.context.get('event')
+        if not event:
+            raise serializers.ValidationError({
+                "message": "关联的赛事信息不存在",
+                "duplicate_info": None
+            })
+
+        name = attrs.get('name')
+        dob = attrs.get('dob')
+        gender = attrs.get('gender')
+
+        # 1. 查询是否存在重复人员
+        duplicate_person_qs = Person.objects.filter(
+            event=event,
+            name=name,
+            dob=dob,
+            gender=gender
+        )
+        if duplicate_person_qs.exists():
+            # 2. 获取第一个重复的人员对象
+            duplicate_person = duplicate_person_qs.first()
+
+            # 3. 查询该人员的第一个管理关系记录
+            user_person = UserPerson.objects.filter(
+                person=duplicate_person,
+                relation_type='manager'
+            ).first()  # 仅取第一个管理关系
+
+            # 4. 初始化重复信息（默认值）
+            duplicate_info = {
+                "person_id": duplicate_person.id,
+                "registration_id": None,  # 单数：仅返回第一个报名记录ID
+                "user_id": None,  # 单数：仅返回第一个关联用户ID
+                "event_id": event.id
+            }
+
+            # 5. 仅取第一个关联的报名记录和用户ID
+            if user_person:
+                # 查询该用户在当前赛事下的第一个报名记录
+                registration = Registration.objects.filter(
+                    submitted_by=user_person.userinfo,
+                    event=event
+                ).first()
+                if registration:
+                    duplicate_info["registration_id"] = registration.id  # 第一个报名记录ID
+                    duplicate_info["user_id"] = user_person.userinfo.id  # 第一个关联用户ID
+
+            # 6. 抛出包含第一个重复记录的错误
+            raise serializers.ValidationError({
+                "message": f"该赛事下已存在【姓名：{name}，出生日期：{dob}，性别：{gender}】的人员，无法重复添加",
+                "duplicate_info": duplicate_info
+            })
+
+        return attrs
+
+    def create(self, validated_data):
+        event = self.context.get('event')
+        person = Person.objects.create(event=event, **validated_data)
+        return person
+
