@@ -8062,7 +8062,7 @@ class RegistrationSummaryAPIView(APIView):
                 "is_home": event.is_home
             },
             "total_athlete_count": total_athlete_count,
-            "total_reg_detail_count": f"{individual_set_count}/{group_set_count}",
+            "total_registration_detail_count": f"{individual_set_count}/{group_set_count}",
             "individual_set_count": individual_set_count,
             "group_set_count": group_set_count,
             "registration_list": registration_list
