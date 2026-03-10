@@ -27,7 +27,7 @@ from django.contrib.auth.hashers import check_password
 from django.core.cache import cache, caches
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction, IntegrityError
-from django.db.models import Count, Prefetch, Q, F
+from django.db.models import Count, Prefetch, Q, F, Max, Min
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 # 过滤
@@ -830,20 +830,47 @@ class EventCategoryAPIView(APIView):
         event_data_serializer=serializers.EventNameCatStaSerializer(event_data)
 
         # 3. 查询分类，并通过annotate统计关联数据数量（修复计数错误）
+        rule_count = models.EventPersonRule.objects.filter(
+            event_id=event_id,
+            is_deleted=False
+        ).count()
+
+        # 5️⃣ 查询分类并统计数量
         qs = models.EventCategory.objects.filter(
             is_deleted=False,
             event_id=event_id,
             event__created_by=user.id
         ).annotate(
-            # 统计该分类下的分组数量（使用正确的related_name + distinct=True）
-            group_count=Count('groups', filter=Q(groups__is_deleted=False), distinct=True),
-            # 统计该分类下的规则数量
-            rule_count=Count('person_rules', filter=Q(person_rules__is_deleted=False), distinct=True),
-            # 统计该分类下的项目数量
-            item_count=Count('items', filter=Q(items__is_deleted=False), distinct=True),
-            # 统计该分类下的子项目数量（通过item关联，更准确 + distinct=True）
-            subitem_count=Count('items__subitems', filter=Q(items__subitems__is_deleted=False), distinct=True)
+
+            # 分类下分组数量
+            group_count=Count(
+                'groups',
+                filter=Q(groups__is_deleted=False),
+                distinct=True
+            ),
+
+            # 分类下项目数量
+            item_count=Count(
+                'items',
+                filter=Q(items__is_deleted=False),
+                distinct=True
+            ),
+
+            # 分类下子项目数量
+            subitem_count=Count(
+                'items__subitems',
+                filter=Q(items__subitems__is_deleted=False),
+                distinct=True
+            )
+
         ).order_by("-id")
+
+        # 6️⃣ 序列化分类数据
+        serializer = serializers.EventCategoryGETSerializer(
+            qs,
+            many=True,
+            context={"rule_count": rule_count}
+        )
         # 4. 序列化
         serializer = serializers.EventCategoryGETSerializer(qs, many=True)
         # 5. 返回响应
@@ -924,7 +951,6 @@ class EventPersonRuleAPIView(APIView):
         qs = models.EventPersonRule.objects.filter(
             is_deleted=False,
             event_id=event_id,
-            category_id=category_id,
             event__created_by=user.id  # 校验规则所属比赛归当前用户所有
         ).order_by("-id")
 
@@ -956,7 +982,6 @@ class EventPersonRuleAPIView(APIView):
         required_identity = request.data.get("required_identity")
         if models.EventPersonRule.objects.filter(
             event_id=event_id,
-            category_id=category_id,
             required_identity=required_identity,
             is_deleted=False
         ).exists():
@@ -1005,16 +1030,14 @@ class EventPersonRuleAPIView(APIView):
             )
         # 校验重复规则（排除自身ID）
         event_id = request.data.get("event", obj.event.id)
-        category_id = request.data.get("category", obj.category.id)
         required_identity = request.data.get("required_identity", obj.required_identity)
         if models.EventPersonRule.objects.filter(
             event_id=event_id,
-            category_id=category_id,
             required_identity=required_identity,
             is_deleted=False
         ).exclude(id=data_id).exists():
             return Response(
-                {"code": 4003, "message": f"该比赛-{category_id}分类下，已存在【{required_identity}】的规则，请勿重复创建"},
+                {"code": 4003, "message": f"该比赛下，已存在【{required_identity}】的规则，请勿重复创建"},
                 status=status.HTTP_400_BAD_REQUEST
             )
         # 保存修改
@@ -1563,7 +1586,6 @@ class EventRuleVerifyAPIView(APIView):
         # ========== 2. 查询指定比赛+分类下的【启用+未删除】的所有身份规则 ==========
         rule_queryset = models.EventPersonRule.objects.filter(
             event_id=event_id,
-            category_id=category_id,
             is_deleted=False,  # 过滤软删除数据
             is_enabled=True,  # 只查启用的规则
         ).values("id", "required_identity", "field_type_config", "limit_count")
@@ -1805,7 +1827,6 @@ class CheckEventCompleteAPI(APIView):
                 # 按「比赛ID+分类ID」查询该分类下启用的人员规则（核心：绑定分类，而非比赛全局）
                 person_rule_list = models.EventPersonRule.objects.filter(
                     event_id=event_id,
-                    category_id=cate_id,  # 关键：关联当前分类ID
                     is_enabled=True
                 )
                 if person_rule_list.exists():
@@ -5339,6 +5360,51 @@ class RegistrationFinalVerifyAPIView(APIView):
                     result["errors"].append(error)
                     result["message"] = "报名记录不存在"
                     registration = None
+            try:
+                # 转换比赛报名时间为datetime对象（请根据实际存储格式调整strptime的格式）
+                # 假设存储格式为：%Y-%m-%d %H:%M:%S（如2026-02-08 09:00:00）
+                event = registration.event
+                reg_start = None
+                if event.registration_start_time:
+                    reg_start = datetime.datetime.strptime(event.registration_start_time, "%Y-%m-%d")
+
+                reg_end = None
+                if event.registration_end_time:
+                    reg_end = datetime.datetime.strptime(event.registration_end_time, "%Y-%m-%d")
+            except ValueError:
+                # 报名时间格式错误
+                return Response({
+                    "code": 4011,
+                    "message": "比赛的报名时间格式不正确，请联系管理员修改"
+                })
+
+            # 获取当前时间（使用django timezone处理时区问题）
+            now = timezone.now().replace(tzinfo=None)  # 转为无时区对象，与转换后的时间统一
+
+            # 校验当前时间是否在报名时间段内
+            if reg_start and now < reg_start:
+                error = {
+                    "code": 4011,
+                    "msg": f"比赛未开始",
+                    "field": "registration_id",
+                    "id": registration_id,
+                    "error_name": f"报名记录ID：{registration_id}"
+                }
+                result["errors"].append(error)
+                result["message"] = "报名记录不存在"
+                registration = None
+
+            if reg_end and now > reg_end:
+                error = {
+                    "code": 4011,
+                    "msg": f"比赛已结束，请勿报名",
+                    "field": "registration_id",
+                    "id": registration_id,
+                    "error_name": f"报名记录ID：{registration_id}"
+                }
+                result["errors"].append(error)
+                result["message"] = "报名记录不存在"
+                registration = None
 
             # 3. 批量查询所有关联数据（核心优化：一次性查询所有需要的关联数据）
             if registration:
@@ -6259,12 +6325,12 @@ class HomeCarouselAPIView(APIView):
             event_home = Event.objects.filter(
                 is_home=True,
                 is_deleted=False
-            )
+            ).order_by('-id')
             # 2. 查询轮播展示的比赛
             event_carousel = Event.objects.filter(
                 is_carousel=True,
                 is_deleted=False
-            )
+            ).order_by('-id')
 
             # 3. 查询距离报名开始时间15天内的比赛
             # 【关键修复】移除__ne，改用exclude排除空字符串
@@ -7542,254 +7608,6 @@ class RegistrationSecretTokenAPIView(APIView):
 # 比赛数据汇总
 class RegistrationSummaryAPIView(APIView):
     pagination_class = CustomPagination
-
-    # def get(self, request):
-    #     user_data = request.user
-    #     event_id = request.query_params.get('event_id')
-    #     if not event_id:
-    #         return Response({"code": 400, "msg": "缺少参数：event_id", "data": None}, status=400)
-    #
-    #     organization = request.query_params.get('organization', '')
-    #
-    #     try:
-    #         event = Event.objects.select_related('created_by').get(id=event_id, created_by=user_data)
-    #     except Event.DoesNotExist:
-    #         return Response({"code": 404, "msg": "比赛不存在", "data": None}, status=404)
-    #
-    #     # 构建主查询集，并应用所有过滤条件
-    #     # 使用 exclude 来过滤 status='草稿' 的情况
-    #     base_registration_qs = Registration.objects.filter(
-    #         event_id=event_id
-    #     ).exclude(status='草稿').select_related('submitted_by').order_by('-id')
-    #
-    #     if organization:
-    #         base_registration_qs = base_registration_qs.filter(organization__icontains=organization)
-    #
-    #     # 使用 prefetch_related 预加载所有相关数据
-    #     # 关键：在查询集中就过滤掉草稿相关的详情和选择项
-    #     registrations_with_details = base_registration_qs.prefetch_related(
-    #         Prefetch(
-    #             'registrationdetail_set',
-    #             queryset=RegistrationDetail.objects.select_related('category', 'group', 'item',
-    #                                                                'user').prefetch_related(
-    #                 Prefetch(
-    #                     'registrationselectitem_set',
-    #                     queryset=RegistrationSelectItem.objects.select_related('subitem', 'user').prefetch_related(
-    #                         'registrationselectitemathlete_set__person',  # 预加载运动员详情
-    #                         'registrationselectitemathlete_set__category',
-    #                         'registrationselectitemathlete_set__user',
-    #                     ),
-    #                     to_attr='select_items'  # 将结果存储在 'select_items' 属性上
-    #                 )
-    #             ),
-    #             to_attr='details'  # 将结果存储在 'details' 属性上
-    #         ),
-    #         Prefetch(
-    #             'eventperson_set',
-    #             queryset=EventPerson.objects.select_related('person', 'user'),
-    #             to_attr='event_persons'
-    #         )
-    #     )
-    #
-    #     # 分页处理
-    #     paginator = self.pagination_class()
-    #     paginated_registrations = paginator.paginate_queryset(registrations_with_details, request)
-    #
-    #     # --- 计算总人数 ---
-    #     # 1. 计算总详情数 (RegistrationDetail)
-    #     total_reg_detail_count = sum(len(reg.details) for reg in paginated_registrations)
-    #
-    #     # 2. 计算总运动员数 (去重的 person_id)，在分页数据上计算
-    #     all_athlete_person_ids = set()
-    #     for reg in paginated_registrations:
-    #         for detail in reg.details:
-    #             for select_item in detail.select_items:
-    #                 for athlete in select_item.registrationselectitemathlete_set.all():
-    #                     if athlete.person:
-    #                         all_athlete_person_ids.add(athlete.person.id)
-    #     total_athlete_count = len(all_athlete_person_ids)
-    #
-    #     # --- 如果 total_athlete_count 需要是整个事件的总数（而非分页后），则使用此方法 ---
-    #     # 这个查询应该在分页之前进行，以避免对分页后的小集合进行全表扫描
-    #     # total_athlete_count_query = RegistrationSelectItemAthlete.objects.filter(
-    #     #     reg_item__registration__registration__event_id=event_id
-    #     # ).exclude(
-    #     #     reg_item__registration__registration__status='草稿'
-    #     # ).aggregate(total=Count('person_id', distinct=True))['total']
-    #     # total_athlete_count = total_athlete_count_query or 0
-    #
-    #     # --- 构建响应数据 ---
-    #     registration_list = []
-    #     for reg in paginated_registrations:
-    #         # 处理 event_persons
-    #         event_persons_data = []
-    #         contact_data = {}  # 初始化联系人数据
-    #         for ep in reg.event_persons:
-    #             person_data = {
-    #                 "id": ep.id,
-    #                 "person_id": ep.person.id if ep.person else None,
-    #                 "person_name": ep.person.name if ep.person else "",
-    #                 "id_number": ep.person.id_number if (ep.person and ep.person.id_number) else "",
-    #                 "phone_number": ep.person.phone_number if (ep.person and ep.person.phone_number) else "",
-    #                 "email": ep.person.email if (ep.person and ep.person.email) else "",
-    #                 "gender": ep.person.gender if (ep.person and ep.person.gender) else "",
-    #                 "dob": ep.person.dob if (ep.person and ep.person.dob) else "",
-    #                 "identity": ep.identity,
-    #                 # "relation_type": ..., # 需要 UserPerson 表数据，此处省略或按需添加
-    #                 "user_info": {
-    #                     "id": ep.user.id,
-    #                     "nickname": ep.user.nickname,
-    #                     "phone": ep.user.phone
-    #                 } if ep.user else None
-    #             }
-    #             if ep.identity == '赛事联系人':
-    #                 contact_data.update({  # 更新联系人数据
-    #                     "contact_id": ep.id,
-    #                     "contact_person_id": ep.person.id if ep.person else None,
-    #                     "contact_name": ep.person.name if ep.person else "",
-    #                     "contact_phone": ep.person.phone_number if (ep.person and ep.person.phone_number) else "",
-    #                     "contact_email": ep.person.email if (ep.person and ep.person.email) else "",
-    #                     "contact_identity": ep.identity,
-    #                     "contact_user_info": {
-    #                         "id": ep.user.id,
-    #                         "nickname": ep.user.nickname,
-    #                         "phone": ep.user.phone
-    #                     } if ep.user else None
-    #                 })
-    #             event_persons_data.append(person_data)
-    #
-    #         details_data = []
-    #         for detail in reg.details:
-    #             select_items_data = []
-    #             for select_item in detail.select_items:
-    #                 athletes_data = [
-    #                     {
-    #                         "id": a.id,
-    #                         "person_id": a.person.id if a.person else None,
-    #                         "person_name": a.person.name if a.person else "",
-    #                         "id_number": a.person.id_number if (a.person and a.person.id_number) else "",
-    #                         "phone_number": a.person.phone_number if (a.person and a.person.phone_number) else "",
-    #                         "gender": a.person.gender if (a.person and a.person.gender) else "",
-    #                         "identity": a.identity,
-    #                         "category_name": a.category.category_name if a.category else ""
-    #                     }
-    #                     for a in select_item.registrationselectitemathlete_set.all()
-    #                 ]
-    #
-    #                 subitem_info = {}
-    #                 if select_item.subitem:
-    #                     subitem = select_item.subitem
-    #                     # 注意：这里的子项目统计（如 is_over_limit）是基于 *所有* 报名的，
-    #                     # 但查询是基于 *非草稿* 报名的。逻辑上是一致的。
-    #                     subitem_athlete_count_query = RegistrationSelectItemAthlete.objects.filter(
-    #                         reg_item__subitem_id=subitem.id,
-    #                         reg_item__registration__registration__event_id=event_id
-    #                     ).exclude(
-    #                         reg_item__registration__registration__status='草稿'  # 使用 exclude 而不是 __ne
-    #                     ).aggregate(count=Count('person_id', distinct=True))
-    #
-    #                     subitem_athlete_count = subitem_athlete_count_query['count'] or 0
-    #
-    #                     is_over_limit = subitem.limit_num != -1 and subitem_athlete_count > subitem.limit_num
-    #                     is_below_min = subitem.limit_min_num != -1 and (
-    #                         subitem_athlete_count < subitem.limit_min_num if subitem.limit_min_num != -1 else False)
-    #                     # ... (is_in_time_limit logic) ...
-    #
-    #                     subitem_info = {
-    #                         "id": subitem.id,
-    #                         "name": subitem.subitem_name,
-    #                         "limit_num": subitem.limit_num,
-    #                         "limit_min_num": subitem.limit_min_num,
-    #                         "limit_gender": subitem.limit_gender,
-    #                         "limit_start_time": subitem.limit_start_time.strftime(
-    #                             "%Y-%m-%d") if subitem.limit_start_time else None,
-    #                         "limit_end_time": subitem.limit_end_time.strftime(
-    #                             "%Y-%m-%d") if subitem.limit_end_time else None,
-    #                         "current_athlete_count": subitem_athlete_count,
-    #                         "is_over_limit": is_over_limit,
-    #                         "is_below_min": is_below_min,
-    #                         # "is_in_time_limit": is_in_time_limit # 按需添加
-    #                     }
-    #
-    #                 select_items_data.append({
-    #                     "id": select_item.id,
-    #                     "audio": select_item.audio,
-    #                     "audio_name": select_item.audio_name,
-    #                     "subitem": subitem_info,
-    #                     "select_item_user_info": {
-    #                         "id": select_item.user.id,
-    #                         "nickname": select_item.user.nickname,
-    #                         "phone": select_item.user.phone
-    #                     } if select_item.user else None,
-    #                     "athletes": athletes_data
-    #                 })
-    #
-    #             details_data.append({
-    #                 "id": detail.id,
-    #                 "team_name": detail.team_name,
-    #                 "team_logo": detail.team_logo,
-    #                 "category": {"id": detail.category.id,
-    #                              "name": detail.category.category_name} if detail.category else None,
-    #                 "group": {"id": detail.group.id, "name": detail.group.group_name} if detail.group else None,
-    #                 "item": {"id": detail.item.id, "name": detail.item.item_name} if detail.item else None,
-    #                 "is_existence": detail.is_existence,
-    #                 "user_info": {
-    #                     "id": detail.user.id,
-    #                     "nickname": detail.user.nickname,
-    #                     "phone": detail.user.phone
-    #                 } if detail.user else None,
-    #                 "select_items": select_items_data,
-    #             })
-    #
-    #         registration_list.append({
-    #             "id": reg.id,
-    #             "organization": reg.organization,
-    #             "status": reg.status,
-    #             "cost_img": reg.cost_img,
-    #             "submitted_by": {
-    #                 "id": reg.submitted_by.id,
-    #                 "nickname": reg.submitted_by.nickname,
-    #                 "phone": reg.submitted_by.phone
-    #             } if reg.submitted_by else None,
-    #             # 联系人数据
-    #             "contact_id": contact_data.get("contact_id"),
-    #             "contact_person_id": contact_data.get("contact_person_id"),
-    #             "contact_name": contact_data.get("contact_name"),
-    #             "contact_phone": contact_data.get("contact_phone"),
-    #             "contact_email": contact_data.get("contact_email"),
-    #             "contact_identity": contact_data.get("contact_identity"),
-    #             "contact_user_info": contact_data.get("contact_user_info"),
-    #             "event_persons": event_persons_data,
-    #             "registration_details": details_data,
-    #             "reg_athlete_total": len(set(a.person.id for d in reg.details for si in d.select_items for a in
-    #                                          si.registrationselectitemathlete_set.all() if a.person)),  # 当前报名记录的运动员总数
-    #         })
-    #
-    #     response_data = {
-    #         "event_info": {
-    #             "id": event.id,
-    #             "event_name": event.event_name,
-    #             "image_url": event.image_url,
-    #             "event_category": event.event_category,
-    #             "event_location": event.event_location,
-    #             "start_end_time": event.start_end_time,
-    #             "status": event.status,
-    #             "contact_name": event.contact_name,
-    #             "contact_info": event.contact_info,
-    #             "created_by": {
-    #                 "id": event.created_by.id,
-    #                 "nickname": event.created_by.nickname,
-    #                 "phone": event.created_by.phone
-    #             } if event.created_by else None,
-    #             "is_carousel": event.is_carousel,
-    #             "is_home": event.is_home
-    #         },
-    #         "total_athlete_count": total_athlete_count,
-    #         "total_registration_detail_count": total_reg_detail_count,
-    #         "registration_list": registration_list
-    #     }
-    #
-    #     return paginator.get_paginated_response(response_data)
     def get(self, request):
         user_data = request.user
         event_id = request.query_params.get('event_id')
@@ -8069,6 +7887,173 @@ class RegistrationSummaryAPIView(APIView):
         }
 
         return paginator.get_paginated_response(response_data)
+    def post(self, request):
+
+        event_id = request.data.get("event_id")
+
+        if not event_id:
+            return Response({
+                "code": 400,
+                "msg": "缺少 event_id",
+                "data": {}
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        # 已通过的报名
+        approved_regs = Registration.objects.filter(
+            event_id=event_id,
+            status='已通过'
+        )
+        for reg in approved_regs:
+            print( reg,len(approved_regs))
+
+
+        # 集体项目关键词
+        team_keywords = ['团体', '集体', '接力', '队']
+
+        team_q = Q()
+        for kw in team_keywords:
+            team_q |= Q(subitem__item__item_name__icontains=kw)
+
+        # 基础查询
+        base_qs = RegistrationSelectItem.objects.filter(
+            registration__registration__in=approved_regs,
+            subitem__isnull=False
+        )
+        print(len(base_qs))
+
+        # 2️⃣ 运动员去重人数
+        unique_athletes = base_qs.values('user_id').distinct().count()
+
+        # 3️⃣ 个人成套数
+        personal_set_count = base_qs.exclude(team_q).count()
+
+        # 4️⃣ 集体成套数
+        team_set_count = base_qs.filter(team_q).values(
+            'registration__registration__organization',
+            'subitem__item_id'
+        ).distinct().count()
+
+        return Response({
+            "code": 2001,
+            "msg": "success",
+            "data": {
+                "unique_athletes": unique_athletes,
+                "unit_count": len(approved_regs),
+                "personal_set_count": personal_set_count,
+                "team_set_count": team_set_count
+            }
+        })
+
+    def put(self, request):
+        total_start = time.time()
+        print("========== 请求开始 ==========")
+
+        step = time.time()
+        event_id = request.query_params.get("event_id")
+        status = request.query_params.get("status")
+        organization_name = request.query_params.get("organization")
+        print("参数解析耗时:", time.time() - step)
+
+        if not event_id:
+            return Response({"code": 400, "msg": "缺少 event_id"}, status=400)
+
+        filters = {"event_id": event_id}
+
+        if status:
+            filters["reg_item__registration__registration__status"] = status
+
+        if organization_name:
+            filters["reg_item__registration__registration__organization__icontains"] = organization_name
+
+        # 1️⃣ 统计单位人数 + 状态 + registration_id
+        step = time.time()
+        qs = (
+            RegistrationSelectItemAthlete.objects
+            .exclude(reg_item__registration__registration__status='草稿')
+            .filter(**filters)
+            .values("reg_item__registration__registration__organization")
+            .annotate(
+                count=Count("person_id", distinct=True),
+                status=Max("reg_item__registration__registration__status"),
+                registration_id=Min("reg_item__registration__registration__id")
+            )
+        )
+
+        org_data = {
+            row["reg_item__registration__registration__organization"]: {
+                "count": row["count"],
+                "status": row["status"],
+                "registration_id": row["registration_id"]
+            }
+            for row in qs
+        }
+
+        organizations = list(org_data.keys())
+
+        print("统计单位人数耗时:", time.time() - step)
+
+        # 2️⃣ 查询联系人
+        step = time.time()
+        contacts = (
+            EventPerson.objects
+            .filter(
+                event_id=event_id,
+                reg__organization__in=organizations
+            )
+            .select_related("person", "reg")
+            .order_by("reg__organization", "id")
+        )
+
+        contacts = list(contacts)
+        print("查询联系人耗时:", time.time() - step)
+
+        # 3️⃣ 构建联系人字典
+        step = time.time()
+        contact_dict = {}
+
+        for c in contacts:
+            org = c.reg.organization
+
+            if org not in contact_dict:
+                contact_dict[org] = {
+                    "person_id": c.person.id,
+                    "name": getattr(c.person, "name", ""),
+                    "phone": getattr(c.person, "phone", ""),
+                }
+
+        print("构建联系人字典耗时:", time.time() - step)
+
+        # 4️⃣ 合并数据
+        step = time.time()
+        data = []
+
+        for org, info in org_data.items():
+            data.append({
+                "organization": org,
+                "registration_id": info["registration_id"],
+                "count": info["count"],
+                "status": info["status"],
+                "contact": contact_dict.get(org)
+            })
+
+        print("合并数据耗时:", time.time() - step)
+
+        # 5️⃣ 分页
+        step = time.time()
+        paginator = CustomPagination()
+        page = paginator.paginate_queryset(data, request)
+        print("分页处理耗时:", time.time() - step)
+
+        print("========== 总耗时:", time.time() - total_start, "==========")
+
+        if page is not None:
+            return paginator.get_paginated_response(page)
+
+        return Response({
+            "code": 0,
+            "msg": "ok",
+            "data": data
+        })
 
 
 

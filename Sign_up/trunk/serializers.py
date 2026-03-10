@@ -39,22 +39,23 @@ class EventCategorySerializer(serializers.ModelSerializer):
         fields = '__all__'
 # 赛事分类信息序列化器（新增关联数据数量字段）
 class EventCategoryGETSerializer(serializers.ModelSerializer):
-    """比赛分类序列化器（新增关联数据数量字段）"""
-    # 新增四个只读字段，对应annotate的统计结果
-    group_count = serializers.IntegerField(read_only=True, help_text='该分类下的分组数量')
-    rule_count = serializers.IntegerField(read_only=True, help_text='该分类下的规则数量')
-    item_count = serializers.IntegerField(read_only=True, help_text='该分类下的项目数量')
-    subitem_count = serializers.IntegerField(read_only=True, help_text='该分类下的子项目数量')
+
+    group_count = serializers.IntegerField(read_only=True)
+    item_count = serializers.IntegerField(read_only=True)
+    subitem_count = serializers.IntegerField(read_only=True)
+
+    rule_count = serializers.SerializerMethodField()
 
     class Meta:
         model = EventCategory
-        # 保留原有字段 + 新增的数量字段
         fields = [
             'id', 'event', 'category_name', 'description',
             'created_at', 'updated_at', 'is_deleted',
-            'group_count', 'rule_count', 'item_count', 'subitem_count'  # 新增数量字段
+            'group_count', 'rule_count', 'item_count', 'subitem_count'
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at', 'is_deleted']
+
+    def get_rule_count(self, obj):
+        return self.context.get("rule_count", 0)
 
 # 赛事报名人员规则序列化器
 class EventPersonRuleSerializer(serializers.ModelSerializer):
@@ -63,19 +64,19 @@ class EventPersonRuleSerializer(serializers.ModelSerializer):
     required_identity_display = serializers.CharField(source='get_required_identity_display', read_only=True)
     # 关联字段可自定义返回格式（如只返回ID+名称，而非完整对象）
     event_name = serializers.CharField(source='event.name', read_only=True)
-    category_name = serializers.CharField(source='category.name', read_only=True)
+    # category_name = serializers.CharField(source='category.name', read_only=True)
 
     class Meta:
         model = EventPersonRule
         fields = [
-            'id', 'event', 'event_name', 'category', 'category_name',
+            'id', 'event', 'event_name',
             'required_identity', 'required_identity_display',
             'field_type_config', 'limit_count', 'is_enabled', 'description',
             'created_at', 'updated_at', 'is_deleted'
         ]
         # 只读字段（无需前端传入，由系统自动生成/维护）
         read_only_fields = ['id', 'created_at', 'updated_at', 'is_deleted',
-                            'event_name', 'category_name', 'required_identity_display']
+                            'event_name',  'required_identity_display']
 
     def validate_field_type_config(self, value):
         """
