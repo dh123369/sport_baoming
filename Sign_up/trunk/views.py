@@ -2,6 +2,7 @@
 import base64
 import datetime
 import hashlib
+import io
 import json
 import os
 import random
@@ -33,6 +34,7 @@ from django.shortcuts import get_object_or_404
 # 过滤
 from django_filters.rest_framework import DjangoFilterBackend
 from django_redis import get_redis_connection
+from openpyxl.workbook import Workbook
 from rest_framework import status
 from rest_framework.decorators import action
 # 排序
@@ -9869,3 +9871,101 @@ class RegistrationDetailView(APIView):
         except Exception as e:
             # 4. 异常捕获
             return Response({"code": 500, "msg": f"修改失败：{str(e)}"})
+
+
+#导出所有比赛下面的所有项目的所有子项目的所有运动员的信息
+class ExportEventAthletesAPIView(APIView):
+    """
+    导出比赛所有项目子项目运动员
+    """
+
+    def post(self, request):
+        event_id = request.data.get("event_id")
+
+        if not event_id:
+            return Response({"msg": "缺少 event_id 参数"}, status=400)
+
+        queryset = (
+            RegistrationSelectItemAthlete.objects
+            .select_related(
+                "event",
+                "category",
+                "person",
+                "reg_item",
+                "reg_item__subitem",
+                "reg_item__registration",
+                "reg_item__registration__registration",
+                "reg_item__registration__group",
+                "reg_item__registration__item",
+            )
+            .filter(
+                event_id=event_id,
+                is_deleted=False,
+                reg_item__is_deleted=False,
+                reg_item__registration__is_deleted=False,
+                reg_item__registration__registration__is_deleted=False,
+                reg_item__registration__registration__status="已通过"
+            )
+        )
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "运动员信息"
+
+        headers = [
+            "赛事名称",
+            "分类",
+            "分组",
+            "项目",
+            "子项目",
+            "报名单位",
+            "队伍名称",
+            "身份",
+            "姓名",
+            "身份证号",
+            "手机号",
+            "性别",
+            "出生日期"
+        ]
+
+        ws.append(headers)
+
+        for athlete in queryset.iterator(chunk_size=1000):
+
+            reg_item = athlete.reg_item
+            reg_detail = reg_item.registration if reg_item else None
+            reg_main = reg_detail.registration if reg_detail else None
+            subitem = reg_item.subitem if reg_item else None
+
+            person = athlete.person
+
+            ws.append([
+                athlete.event.event_name if athlete.event else "",
+                athlete.category.category_name if athlete.category else "",
+                reg_detail.group.group_name if reg_detail and reg_detail.group else "",
+                reg_detail.item.item_name if reg_detail and reg_detail.item else "",
+                subitem.subitem_name if subitem else "",
+                reg_main.organization if reg_main else "",
+                reg_detail.team_name if reg_detail else "",
+                athlete.identity,
+                person.name if person else "",
+                person.id_number if person else "",
+                person.phone_number if person else "",
+                person.gender if person else "",
+                str(person.dob) if person and person.dob else "",
+            ])
+
+        # ===============================
+        # 保存到 view.py 同级目录
+        # ===============================
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+
+        filename = f"event_{event_id}_athletes.xlsx"
+        file_path = os.path.join(current_dir, filename)
+
+        wb.save(file_path)
+
+        return Response({
+            "msg": "导出成功",
+            "file_path": file_path
+        })

@@ -114,6 +114,8 @@ urlpatterns = [
     path('RegistrationDetailAPI/', views.RegistrationDetailView.as_view()),
     #修改图片（群聊的）
     path('EventImageUpdateAPI/', views.EventImageUpdateAPIView.as_view()),
+    #获取用户已报名的记录列表
+    path('ExportEventAthletesAPI/', views.ExportEventAthletesAPIView.as_view()),
 ]
 
 router = DefaultRouter()
