@@ -101,39 +101,52 @@ WSGI_APPLICATION = 'DjangoApi.wsgi.application'
 #     }
 # }
 
+# DATABASES = {
+#      'default': {
+#         'ENGINE': 'django.db.backends.mysql',
+#         'NAME': 'sport_baoming',
+#         'USER': 'xxkz',
+#         'PASSWORD': '123asd.A',
+#         'HOST': 'sh-cynosdbmysql-grp-n4pnmsmq.sql.tencentcdb.com',
+#         'PORT': '22295',
+#         'OPTIONS': {
+#             "init_command": "SET sql_mode='STRICT_TRANS_TABLES'",
+#             'charset': 'utf8mb4',
+#             'use_unicode': True,
+#         }
+#     }
+# }
+
 DATABASES = {
-     'default': {
+    'default': {
         'ENGINE': 'django.db.backends.mysql',
-        'NAME': 'sport_baoming',
-        'USER': 'xxkz',
-        'PASSWORD': '123asd.A',
-        'HOST': 'sh-cynosdbmysql-grp-n4pnmsmq.sql.tencentcdb.com',
-        'PORT': '22295',
+        'NAME': 'sport2',# 数据库的名字
+        'USER': 'root',
+        'PASSWORD': 'dh20051122',
+        'HOST': '127.0.0.1',
+        'PORT': '3306',
         'OPTIONS': {
             "init_command": "SET sql_mode='STRICT_TRANS_TABLES'",
-            'charset': 'utf8mb4',
-            'use_unicode': True,
         }
     }
 }
 
 CACHES = {
-    "default": {
-        # 应用 django-redis 库的 RedisCache 缓存类
+    "default": {  # 若想保留原有配置，可改名为 "new_redis"，然后在使用时指定
         "BACKEND": "django_redis.cache.RedisCache",
-        # 配置正确的 ip和port
-        "LOCATION": "redis://8.134.130.115/6",
+        # 完整格式：redis://[IP]:[端口]/[数据库编号]
+        "LOCATION": "redis://127.0.0.1:6379/7",
         "OPTIONS": {
-            "DEFAULT_TIMEOUT": 7 * 24 * 60 * 60,
-            # redis客户端类
+            # 新的默认过期时间（1天）
+            "DEFAULT_TIMEOUT": 86400,
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            # redis连接池的关键字参数
             "CONNECTION_POOL_KWARGS": {
-                "max_connections": 100
+                # 根据业务需求调整，小项目可设为50，大项目可设100-200
+                "max_connections": 80
             },
-            "NAMESPACE": "sart",
-            # 如果 redis 设置了密码，那么这里需要设置对应的密码，如果redis没有设置密码，那么这里也不设置
-            "PASSWORD": "123.com.CN",
+            # 可选：添加连接超时配置，避免连接卡住（推荐加上）
+            "SOCKET_CONNECT_TIMEOUT": 5,  # 连接超时5秒
+            "SOCKET_TIMEOUT": 5,  # 读写超时5秒
         }
     }
 }
@@ -238,4 +251,13 @@ CORS_ALLOW_HEADERS = [
     'accept-encoding',
     "x-requested-with",
 ]
+
+#阿里云
+ACCESS_KEY_ID = "LTAI5tDdLStZkdg7g38aeZNi"
+ACCESS_KEY_SECRET = "rKVRJ6E8Nki9J2CBMHi3jMFdE3rCSp"
+
+ENDPOINT = "https://oss-cn-beijing.aliyuncs.com"
+
+BUCKET_NAME = "java-waimai01"
+
 

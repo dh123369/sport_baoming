@@ -23,6 +23,8 @@ class InvalidTokenError(Exception):
 class LoginAuth(BaseAuthentication):
     def authenticate(self, request):
         jwt_value = request.META.get('HTTP_AUTHORIZATION')
+        if not jwt_value:
+            return None
         try:
             payload = jwt_decode_handler(jwt_value)
             user_data = models.UserProToken.objects.filter(current_token=jwt_value).first()

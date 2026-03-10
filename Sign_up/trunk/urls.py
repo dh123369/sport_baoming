@@ -116,6 +116,8 @@ urlpatterns = [
     path('EventImageUpdateAPI/', views.EventImageUpdateAPIView.as_view()),
     #获取用户已报名的记录列表
     path('ExportEventAthletesAPI/', views.ExportEventAthletesAPIView.as_view()),
+    #获取秩序册生成pdf
+    path('event/pdf/',views.EventPDFView.as_view()),
 ]
 
 router = DefaultRouter()

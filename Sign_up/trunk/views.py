@@ -9969,3 +9969,204 @@ class ExportEventAthletesAPIView(APIView):
             "msg": "导出成功",
             "file_path": file_path
         })
+
+
+# pdf功能
+class EventPDFView(APIView):
+    """
+    初始pdf
+    """
+
+    class ChinesePDF(FPDF):
+        def __init__(self):
+            super().__init__(orientation='P', unit='mm', format='A4')
+            font_path = 'C:/Windows/Fonts/simhei.ttf'
+            if os.path.exists(font_path):
+                self.add_font('SimHei', '', font_path, uni=True)
+                self.default_font = 'SimHei'
+            else:
+                self.default_font = 'Arial'
+
+    def format_label(self, title, target_char_count):
+        """
+        强制统一标签的视觉间距（解决3字符"运动员"和2字符"领队/教练"间距不一致问题）
+        :param title: 原始标签（如"领队"、"运动员"）
+        :param target_char_count: 目标视觉宽度（按中文字符数算，如4）
+        :return: 视觉上间距统一的标签字符串
+        """
+        title = title.strip()
+        # 先统一标签的「展示格式」，强制按固定位置补空格（核心修复）
+        label_template = {
+            "参赛单位": "参赛单位",  # 4字符，无需补
+            "领队": "领　　队",  # 2字符，补2个全角空格
+            "教练": "教　　练",  # 2字符，补2个全角空格
+            "运动员": "运 动 员"  # 3字符，补2个中文空格（调整位置，和前两个视觉对齐）
+            # 如需新增标签，直接在这里定义格式即可
+        }
+
+        # 如果是已知标签，直接返回预定义的格式（保证视觉统一）
+        if title in label_template:
+            return label_template[title]
+
+        # 未知标签，按原逻辑兼容处理
+        current_char_count = len(title)
+        if current_char_count >= target_char_count:
+            return title[:target_char_count]
+
+        need_visual_spaces = target_char_count - current_char_count
+        gap_num = current_char_count - 1
+        full_width_space = "　"  # 全角空格
+
+        if gap_num == 0:
+            return title + full_width_space * need_visual_spaces
+        else:
+            base_spaces = need_visual_spaces // gap_num
+            extra_spaces = need_visual_spaces % gap_num
+            result = []
+            for i, char in enumerate(title):
+                result.append(char)
+                if i < gap_num:
+                    result.append(full_width_space * (base_spaces + (1 if i < extra_spaces else 0)))
+            return "".join(result)
+
+    def wrap_names(self, pdf, names, content_width):
+        """
+        手动控制换行，保证 '、' 不会出现在下一行开头
+        """
+        lines = []
+        current_line = ""
+
+        for i, name in enumerate(names):
+            if i == 0:
+                piece = name
+            else:
+                piece = "、" + name  # 顿号始终跟在名字前面
+
+            test_line = current_line + piece
+
+            if pdf.get_string_width(test_line) <= content_width:
+                current_line = test_line
+            else:
+                lines.append(current_line)
+                current_line = name  # 新行直接从名字开始（没有顿号）
+
+        if current_line:
+            lines.append(current_line)
+
+        return lines
+
+    def print_role_block(self, pdf, title, names):
+        if not names:
+            return
+
+        line_height = 6
+        label = self.format_label(title, 4) + ":"
+        # name_text = "、".join(names)
+
+        label_width = 20
+        page_width = pdf.w - pdf.l_margin - pdf.r_margin
+        content_width = page_width - label_width
+
+        # 记录当前位置
+        x = pdf.get_x()
+        y = pdf.get_y()
+
+        pdf.cell(label_width, line_height, label)
+
+        lines = self.wrap_names(pdf, names, content_width)
+
+        for i, line in enumerate(lines):
+            if i == 0:
+                pdf.cell(content_width, line_height, line, ln=True)
+            else:
+                pdf.cell(label_width, line_height, "")  # 对齐
+                pdf.cell(content_width, line_height, line, ln=True)
+
+        pdf.ln(1)
+
+    def get(self, request):
+        event_id = request.query_params.get("event_id")
+
+        try:
+            event_obj = models.Event.objects.get(id=event_id)
+        except models.Event.DoesNotExist:
+            return Response({
+                "code": 4001,
+                "message": "比赛不存在"
+            })
+
+        response = HttpResponse(content_type='application/pdf')
+        filename = f"{event_obj.event_name}_秩序册.pdf"
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+
+        pdf = self.ChinesePDF()
+        pdf.set_margins(left=10, top=10, right=10)
+        pdf.add_page()
+        pdf.set_auto_page_break(auto=True, margin=15)
+
+        # 标题
+        pdf.set_font(pdf.default_font, '', 18)
+        pdf.cell(0, 10, "参赛队名单", align='C', ln=True)
+        pdf.ln(8)
+
+        pdf.set_font(pdf.default_font, '', 12)
+
+        # 改名，避免覆盖 event
+        registrations = Registration.objects.filter(event_id=event_id, status="已通过")
+
+        for reg in registrations:
+            # ===== 单位 =====
+            # pdf.cell(0, 6, f"参赛单位：{reg.organization}", ln=True)
+            self.print_role_block(pdf, "参赛单位", [reg.organization])
+
+            # ===== 领队 =====
+            leaders = EventPerson.objects.filter(
+                event_id=event_id,
+                reg=reg.id,
+                identity="领队"
+            )
+            leader_names = [l.person.name for l in leaders]
+            self.print_role_block(pdf, "领队", leader_names)
+
+            # ===== 教练 =====
+            coaches = EventPerson.objects.filter(
+                event_id=event_id,
+                reg=reg.id,
+                identity="教练"
+            )
+            coach_names = [c.person.name for c in coaches]
+            self.print_role_block(pdf, "教练", coach_names)
+
+            # ===== 运动员 =====
+            players = RegistrationSelectItemAthlete.objects.filter(
+                reg_item__registration__registration__organization=reg.organization,
+                identity="运动员"
+            ).values_list("person__name", flat=True).distinct()
+            players_name = list(players)
+            print(players_name)
+            # player_names = [p.person.name for p in players_name]
+            self.print_role_block(pdf, "运动员", players_name)
+
+            pdf.ln(4)
+
+        import uuid
+        pdf_bytes = bytes(pdf.output(dest='S'))
+
+        file_name = f"{uuid.uuid4()}.pdf"
+
+        oss_path = f"pdf/{file_name}"
+
+        # 上传到OSS
+        bucket.put_object(
+            oss_path,
+            pdf_bytes,
+            headers={"Content-Type": "application/pdf"}
+        )
+
+        pdf_url = f"https://{settings.BUCKET_NAME}.oss-cn-beijing.aliyuncs.com/{oss_path}"
+
+        return Response({
+            "code": 200,
+            "message": "生成成功",
+            "pdf_url": pdf_url
+        })
