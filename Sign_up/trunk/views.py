@@ -9970,6 +9970,74 @@ class ExportEventAthletesAPIView(APIView):
             "file_path": file_path
         })
 
+class ExportEventAthletesAPIView02(APIView):
+    """
+    导出比赛所有项目子项目运动员
+    """
+
+    def get(self, request):
+        event_id = request.query_params.get("event_id")
+        athletes = RegistrationSelectItemAthlete.objects.select_related(
+            "person",
+            "category",
+            "reg_item__subitem",
+            "reg_item__subitem__group"
+        ).filter(event_id=event_id).order_by(
+            "category__category_name",      # 先按分类排序
+            "reg_item__subitem__group__group_name",  # 再按分组排序
+            "reg_item__subitem__subitem_name",       # 再按子项目排序
+            "person__gender",               # 然后按性别
+            "person__name"                  # 最后按姓名
+        )
+
+        # 创建Excel
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "运动员列表"
+
+        # 表头
+        ws.append([
+            "分类",
+            "分组",
+            "子项目",
+            "姓名",
+            "性别",
+            "手机号",
+            "身份"
+        ])
+
+        # 写数据
+        for a in athletes:
+            category = a.category.category_name
+            group = a.reg_item.subitem.group.group_name
+            subitem = a.reg_item.subitem.subitem_name
+
+            person = a.person
+
+            ws.append([
+                category,
+                group,
+                subitem,
+                person.name,
+                person.gender,
+                person.phone_number,
+                a.identity
+            ])
+
+        # Excel写入内存
+        file_stream = BytesIO()
+        wb.save(file_stream)
+        file_stream.seek(0)
+
+        #上传到oss
+        file_name = f"{event_id}_运动员列表.xlsx"
+        file_url = upload_pdf(file_stream.getvalue(),file_name)
+        return Response({
+            "code": 200,
+            "message": "生成成功",
+            "file_url": file_url
+        })
+
 
 # pdf功能
 class EventPDFView(APIView):

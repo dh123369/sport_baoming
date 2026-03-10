@@ -16,10 +16,10 @@ def upload_pdf(pdf_bytes, file_name):
 
     oss_path = f"pdf/{file_name}"
 
-    bucket = oss2.Bucket(
-        auth,
-        "https://oss-cn-beijing.aliyuncs.com",
-        "java-waimai01"
-    )
+    # 上传文件
+    bucket.put_object(oss_path, pdf_bytes)
 
-    return f"https://{settings.BUCKET_NAME}.oss-cn-hangzhou.aliyuncs.com/{oss_path}"
+    # 返回访问地址
+    file_url = f"https://{settings.BUCKET_NAME}.{settings.ENDPOINT.replace('https://', '')}/{oss_path}"
+
+    return file_url
