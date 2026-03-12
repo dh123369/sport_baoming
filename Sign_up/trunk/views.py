@@ -3218,6 +3218,18 @@ class RegistrationDetailAPIView(APIView):
                     status=status.HTTP_200_OK
                 )
 
+            exists = RegistrationSelectItem.objects.filter(
+                registration__registration_id=registration_id,
+                registration__category_id=category_id,
+                registration__group_id=group_id,
+                registration__item_id=item_id,
+                subitem_id=subitem_id
+            ).exists()
+            if exists:
+                return Response({
+                    "code": 4001,
+                    "msg": "该项目子项目已经报名，不能重复报名"
+                })
             # ========== 3. ID参数强转int + 格式校验 ==========
             try:
                 registration_id = int(registration_id)
@@ -6597,6 +6609,7 @@ class PersonListByRegistrationIdView(APIView):
         )
     def post(self, request):
         registration_id = request.data.get('registration_id')
+
         # 步骤1：校验报名记录是否存在（且提交人是当前登录用户）
         try:
             registration = Registration.objects.get(id=registration_id, submitted_by=request.user)
@@ -6608,6 +6621,22 @@ class PersonListByRegistrationIdView(APIView):
                     'data': None,
                     'duplicate_info': None  # 统一返回结构
                 },
+            )
+        event_id = registration.event.id
+        user_person_rels = UserPerson.objects.filter(userinfo=request.user)
+        related_person_ids = user_person_rels.values_list('person_id', flat=True)
+        # 2.3 最终筛选：属于该赛事 + 是提交人关联的人员
+        person_queryset = Person.objects.filter(
+            event=event_id,  # 属于报名记录对应的赛事
+            id__in=related_person_ids,  # 是提交人关联的人员
+            identity='运动员'
+        )
+        # 3. 统计人员总数（核心：保留count）
+        person_count = person_queryset.count()
+        if person_count >=32:
+            return Response(
+                {"code": 4001,
+                 "msg": "该赛事最多允许32人报名"},
             )
         allowed_status = ['草稿', '已驳回']
         if registration.status not in allowed_status:
@@ -6829,6 +6858,15 @@ class PersonListBySubItemIdView(APIView):
             id__in=user_person_rels,
             event_id=target_event_id,
             identity='运动员'
+        ).annotate(
+            subitem_count=Count(
+                'registrationselectitemathlete',
+                filter=Q(
+                    registrationselectitemathlete__event_id=target_event_id
+                )
+            )
+        ).filter(
+            subitem_count__lt=2
         )
 
         # ========== 步骤5：核心逻辑：根据限制条件筛选人员 ==========
