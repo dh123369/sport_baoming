@@ -34,6 +34,7 @@ from django.shortcuts import get_object_or_404
 # 过滤
 from django_filters.rest_framework import DjangoFilterBackend
 from django_redis import get_redis_connection
+from fpdf import FPDF
 from openpyxl.workbook import Workbook
 from rest_framework import status
 from rest_framework.decorators import action
@@ -65,6 +66,8 @@ from .models import Event, EventCategory, EventGroup, EventItem, EventSubItem, R
 from .serializers import RegistrationSubItemSerializer, TeamAddPersonSerializer, TeamPersonListSerializer, \
     TeamPersonUpdateSerializer, PersonCheckSerializer, UserInfoSerializers, EventSerializer, UserInfoByTokenSerializers, \
     EventNameCatStaSerializer, PersonSerializer, PersonCreateSerializer, RegistrationSerializer
+from .utils.oss import upload_pdf, bucket
+from django.conf import settings
 
 jwt_payload_handler = api_settings.JWT_PAYLOAD_HANDLER
 jwt_encode_handler = api_settings.JWT_ENCODE_HANDLER
@@ -7889,8 +7892,8 @@ class RegistrationSummaryAPIView(APIView):
         }
 
         return paginator.get_paginated_response(response_data)
-    def post(self, request):
 
+    def post(self, request):
         event_id = request.data.get("event_id")
 
         if not event_id:
@@ -7900,61 +7903,90 @@ class RegistrationSummaryAPIView(APIView):
                 "data": {}
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # 已通过的报名
+        event =Event.objects.filter(id=event_id).first()
+        event_serializer=EventSerializer(event)
+
+
+        # 已通过报名
         approved_regs = Registration.objects.filter(
             event_id=event_id,
-            status='已通过'
+            status="已通过"
         )
-        for reg in approved_regs:
-            print( reg,len(approved_regs))
-
-
+        registration_list=Registration.objects.filter(
+            event_id=event_id
+        ).exclude(status="草稿")
+        count = registration_list.count()
         # 集体项目关键词
         team_keywords = ['团体', '集体', '接力', '队']
 
         team_q = Q()
         for kw in team_keywords:
-            team_q |= Q(subitem__item__item_name__icontains=kw)
+            team_q |= Q(reg_item__subitem__item__item_name__icontains=kw)
 
-        # 基础查询
-        base_qs = RegistrationSelectItem.objects.filter(
+        # =========================
+        # 1 运动员基础数据
+        # =========================
+        athlete_qs = RegistrationSelectItemAthlete.objects.filter(
+            reg_item__registration__registration__in=approved_regs,
+            reg_item__subitem__isnull=False
+        )
+
+        # 运动员去重人数
+        unique_athletes = athlete_qs.values("person_id").distinct().count()
+
+        # =========================
+        # 2 个人成套数
+        # =========================
+        personal_set_count = (
+            athlete_qs
+            .exclude(team_q)
+            .values(
+                "person_id",
+                "reg_item__subitem__item_id"
+            )
+            .count()
+        )
+
+        # =========================
+        # 3 集体成套数
+        # =========================
+        team_qs = RegistrationSelectItem.objects.filter(
             registration__registration__in=approved_regs,
             subitem__isnull=False
         )
-        print(len(base_qs))
 
-        # 2️⃣ 运动员去重人数
-        unique_athletes = base_qs.values('user_id').distinct().count()
-
-        # 3️⃣ 个人成套数
-        personal_set_count = base_qs.exclude(team_q).count()
-
-        # 4️⃣ 集体成套数
-        team_set_count = base_qs.filter(team_q).values(
-            'registration__registration__organization',
-            'subitem__item_id'
-        ).distinct().count()
+        team_set_count = (
+            team_qs
+            .filter(
+                Q(subitem__item__item_name__icontains='团体') |
+                Q(subitem__item__item_name__icontains='集体') |
+                Q(subitem__item__item_name__icontains='接力') |
+                Q(subitem__item__item_name__icontains='队')
+            )
+            .values(
+                "registration__team_name",
+                "subitem__item_id"
+            )
+            .distinct()
+            .count()
+        )
 
         return Response({
             "code": 2001,
             "msg": "success",
             "data": {
-                "unique_athletes": unique_athletes,
-                "unit_count": len(approved_regs),
-                "personal_set_count": personal_set_count,
-                "team_set_count": team_set_count
+                "count":count,
+                "event_info": event_serializer.data,
+                "total_athlete_count": unique_athletes,  # 运动员人数
+                "unit_count": approved_regs.count(),  # 单位数量
+                "total_registration_detail_count": f"{personal_set_count}/{team_set_count}"
             }
         })
 
     def put(self, request):
-        total_start = time.time()
-        print("========== 请求开始 ==========")
-
-        step = time.time()
         event_id = request.query_params.get("event_id")
         status = request.query_params.get("status")
         organization_name = request.query_params.get("organization")
-        print("参数解析耗时:", time.time() - step)
 
         if not event_id:
             return Response({"code": 400, "msg": "缺少 event_id"}, status=400)
@@ -7968,85 +8000,73 @@ class RegistrationSummaryAPIView(APIView):
             filters["reg_item__registration__registration__organization__icontains"] = organization_name
 
         # 1️⃣ 统计单位人数 + 状态 + registration_id
-        step = time.time()
         qs = (
             RegistrationSelectItemAthlete.objects
-            .exclude(reg_item__registration__registration__status='草稿')
+            .exclude(reg_item__registration__registration__status="草稿")
             .filter(**filters)
-            .values("reg_item__registration__registration__organization")
+            .values(
+                "reg_item__registration__registration__id",
+                "reg_item__registration__registration__organization"
+            )
             .annotate(
                 count=Count("person_id", distinct=True),
-                status=Max("reg_item__registration__registration__status"),
-                registration_id=Min("reg_item__registration__registration__id")
+                status=Max("reg_item__registration__registration__status")
             )
         )
 
         org_data = {
-            row["reg_item__registration__registration__organization"]: {
+            row["reg_item__registration__registration__id"]: {
+                "organization": row["reg_item__registration__registration__organization"],
                 "count": row["count"],
                 "status": row["status"],
-                "registration_id": row["registration_id"]
+                "registration_id": row["reg_item__registration__registration__id"],
             }
             for row in qs
         }
 
-        organizations = list(org_data.keys())
-
-        print("统计单位人数耗时:", time.time() - step)
+        registration_ids = list(org_data.keys())
 
         # 2️⃣ 查询联系人
-        step = time.time()
         contacts = (
             EventPerson.objects
             .filter(
                 event_id=event_id,
-                reg__organization__in=organizations
+                reg_id__in=registration_ids,
+                identity='赛事联系人'
             )
             .select_related("person", "reg")
-            .order_by("reg__organization", "id")
+            .order_by("reg_id", "id")
         )
 
-        contacts = list(contacts)
-        print("查询联系人耗时:", time.time() - step)
-
-        # 3️⃣ 构建联系人字典
-        step = time.time()
+        # 3️⃣ 构建联系人字典（按 registration_id）
         contact_dict = {}
 
         for c in contacts:
-            org = c.reg.organization
+            reg_id = c.reg_id
 
-            if org not in contact_dict:
-                contact_dict[org] = {
+            if reg_id not in contact_dict:
+                contact_dict[reg_id] = {
                     "person_id": c.person.id,
-                    "name": getattr(c.person, "name", ""),
-                    "phone": getattr(c.person, "phone", ""),
+                    "contact_name": getattr(c.person, "name", ""),
+                    "contact_phone": getattr(c.person, "phone_number", ""),
+                    "identity": getattr(c.person, "identity", ""),
                 }
 
-        print("构建联系人字典耗时:", time.time() - step)
-
         # 4️⃣ 合并数据
-        step = time.time()
         data = []
 
-        for org, info in org_data.items():
+        for reg_id, info in org_data.items():
             data.append({
-                "organization": org,
-                "registration_id": info["registration_id"],
-                "count": info["count"],
+                "organization": info["organization"],
+                "registration_id": reg_id,
+                "reg_athlete_total": info["count"],
                 "status": info["status"],
-                "contact": contact_dict.get(org)
+                "contact": contact_dict.get(reg_id)
             })
 
-        print("合并数据耗时:", time.time() - step)
-
         # 5️⃣ 分页
-        step = time.time()
         paginator = CustomPagination()
         page = paginator.paginate_queryset(data, request)
-        print("分页处理耗时:", time.time() - step)
-
-        print("========== 总耗时:", time.time() - total_start, "==========")
 
         if page is not None:
             return paginator.get_paginated_response(page)
@@ -10025,7 +10045,7 @@ class ExportEventAthletesAPIView02(APIView):
             ])
 
         # Excel写入内存
-        file_stream = BytesIO()
+        file_stream = io.BytesIO()
         wb.save(file_stream)
         file_stream.seek(0)
 
@@ -10211,7 +10231,6 @@ class EventPDFView(APIView):
                 identity="运动员"
             ).values_list("person__name", flat=True).distinct()
             players_name = list(players)
-            print(players_name)
             # player_names = [p.person.name for p in players_name]
             self.print_role_block(pdf, "运动员", players_name)
 

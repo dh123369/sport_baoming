@@ -120,7 +120,7 @@ urlpatterns = [
     path('event/pdf/',views.EventPDFView.as_view()),
 
     #生成运动员的excel
-    path('athletes/excel',views.ExportEventAthletesAPIView02.as_view()),
+    path('athletes/excel/',views.ExportEventAthletesAPIView02.as_view()),
 ]
 
 router = DefaultRouter()
