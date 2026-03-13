@@ -13,6 +13,7 @@ import string
 import time
 import uuid
 from collections import defaultdict
+from copy import deepcopy
 # 生成token
 # 构建邮件头
 from email.header import Header
@@ -34,6 +35,8 @@ from django.shortcuts import get_object_or_404
 # 过滤
 from django_filters.rest_framework import DjangoFilterBackend
 from django_redis import get_redis_connection
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from fpdf import FPDF
 from openpyxl.workbook import Workbook
 from rest_framework import status
@@ -5541,18 +5544,18 @@ class RegistrationFinalVerifyAPIView(APIView):
             if registration:
                 self._check_event_person_identity_count(registration, reg_name, result)
 
-            # 6. 校验缴费凭证
-            if registration:
-                if not registration.cost_img or (
-                        isinstance(registration.cost_img, str) and registration.cost_img.strip() == ""):
-                    error = {
-                        "code": 4008,
-                        "msg": f"报名记录【{reg_name}】未上传缴费凭证，请补充缴费凭证后重新提交",
-                        "field": "cost_img",
-                        "id": registration_id,
-                        "error_name": f"报名记录ID：{registration_id}（{reg_name}）"
-                    }
-                    result["errors"].append(error)
+            # # 6. 校验缴费凭证
+            # if registration:
+            #     if not registration.cost_img or (
+            #             isinstance(registration.cost_img, str) and registration.cost_img.strip() == ""):
+            #         error = {
+            #             "code": 4008,
+            #             "msg": f"报名记录【{reg_name}】未上传缴费凭证，请补充缴费凭证后重新提交",
+            #             "field": "cost_img",
+            #             "id": registration_id,
+            #             "error_name": f"报名记录ID：{registration_id}（{reg_name}）"
+            #         }
+            #         result["errors"].append(error)
 
             # 7. 最终结果处理
             if result["errors"]:
@@ -9929,8 +9932,6 @@ class RegistrationDetailView(APIView):
         except Exception as e:
             # 4. 异常捕获
             return Response({"code": 500, "msg": f"修改失败：{str(e)}"})
-
-
 #导出所有比赛下面的所有项目的所有子项目的所有运动员的信息
 class ExportEventAthletesAPIView(APIView):
     """
@@ -10027,76 +10028,6 @@ class ExportEventAthletesAPIView(APIView):
             "msg": "导出成功",
             "file_path": file_path
         })
-
-class ExportEventAthletesAPIView02(APIView):
-    """
-    导出比赛所有项目子项目运动员
-    """
-
-    def get(self, request):
-        event_id = request.query_params.get("event_id")
-        athletes = RegistrationSelectItemAthlete.objects.select_related(
-            "person",
-            "category",
-            "reg_item__subitem",
-            "reg_item__subitem__group"
-        ).filter(event_id=event_id).order_by(
-            "category__category_name",      # 先按分类排序
-            "reg_item__subitem__group__group_name",  # 再按分组排序
-            "reg_item__subitem__subitem_name",       # 再按子项目排序
-            "person__gender",               # 然后按性别
-            "person__name"                  # 最后按姓名
-        )
-
-        # 创建Excel
-        wb = Workbook()
-        ws = wb.active
-        ws.title = "运动员列表"
-
-        # 表头
-        ws.append([
-            "分类",
-            "分组",
-            "子项目",
-            "姓名",
-            "性别",
-            "手机号",
-            "身份"
-        ])
-
-        # 写数据
-        for a in athletes:
-            category = a.category.category_name
-            group = a.reg_item.subitem.group.group_name
-            subitem = a.reg_item.subitem.subitem_name
-
-            person = a.person
-
-            ws.append([
-                category,
-                group,
-                subitem,
-                person.name,
-                person.gender,
-                person.phone_number,
-                a.identity
-            ])
-
-        # Excel写入内存
-        file_stream = io.BytesIO()
-        wb.save(file_stream)
-        file_stream.seek(0)
-
-        #上传到oss
-        file_name = f"{event_id}_运动员列表.xlsx"
-        file_url = upload_pdf(file_stream.getvalue(),file_name)
-        return Response({
-            "code": 200,
-            "message": "生成成功",
-            "file_url": file_url
-        })
-
-
 # pdf功能
 class EventPDFView(APIView):
     """
@@ -10295,3 +10226,932 @@ class EventPDFView(APIView):
             "message": "生成成功",
             "pdf_url": pdf_url
         })
+
+
+class RegistrationDetaiTestlView(APIView):
+
+    REGISTRATION_STATUS_CHOICES = ['草稿', '待审核', '已驳回', '已通过', '已锁定']
+    PERSON_KEYWORDS = ["个人"]
+    GROUP_KEYWORDS = ["集体"]
+    CURRENT_VIEW_DIR = os.path.dirname(os.path.abspath(__file__))
+    HTML_BASE_DIR = os.path.join(CURRENT_VIEW_DIR, "media")
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    TEMPLATE_PATH = os.path.join(BASE_DIR, "", "附件一.docx")
+    TEMPLATE_PATH2 = os.path.join(BASE_DIR, "", "附件二.docx")
+    SAVE_DIR = os.path.join(BASE_DIR, "media", "registration_docs")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        os.makedirs(self.SAVE_DIR, exist_ok=True)
+
+    # ======================================================
+    # 保留字体样式替换段落
+    # ======================================================
+    def read_file_to_base64(self, file_path):
+        """读取本地文件转换为Base64编码（仅新增，不改动其他代码）"""
+        try:
+            if not os.path.exists(file_path):
+                return False, f"文件不存在：{file_path}"
+            # 校验文件大小（企业微信单邮件附件总大小≤50M）
+            file_size = os.path.getsize(file_path) / (1024 * 1024)
+            if file_size > 50:
+                return False, f"文件过大（{file_size:.2f}MB），单文件不超过50M：{file_path}"
+            with open(file_path, "rb") as f:
+                base64_content = base64.b64encode(f.read()).decode("utf-8")
+            return True, base64_content
+        except Exception as e:
+            return False, f"读取文件失败：{file_path}，异常：{str(e)}"
+    def get_wechat_access_token(self):
+        """获取企业微信access_token"""
+        try:
+            params = {
+                "corpid": WECHAT_CORPID,
+                "corpsecret": WECHAT_CORPSECRET
+            }
+            response = requests.get(WECHAT_ACCESS_TOKEN_URL, params=params, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+
+            if result.get("errcode") != 0:
+                return False, f"获取access_token失败：{result.get('errmsg', '未知错误')}"
+
+            return True, result.get("access_token")
+        except requests.exceptions.RequestException as e:
+            return False, f"请求异常：{str(e)}"
+        except Exception as e:
+            return False, f"系统异常：{str(e)}"
+
+    def get_mp_access_token(self):
+        """获取微信公众号access_token（无Redis缓存）"""
+        try:
+            request_params = {
+                "grant_type": "client_credential",
+                "appid": MP_APPID,
+                "secret": MP_APPSECRET
+            }
+            response = requests.get(MP_ACCESS_TOKEN_URL, params=request_params, timeout=10)
+            response.raise_for_status()
+            result = response.json()
+
+            if "errcode" in result and result["errcode"] != 0:
+                err_msg = result.get('errmsg', '未知错误')
+                err_code = result['errcode']
+                return False, f"公众号access_token获取失败：{err_msg}（errcode：{err_code}）"
+
+            new_token = result.get("access_token")
+            if not new_token:
+                return False, "公众号access_token获取失败：返回结果无token"
+
+            return True, new_token
+        except requests.exceptions.RequestException as e:
+            return False, f"公众号access_token请求异常：{str(e)}"
+        except Exception as e:
+            return False, f"公众号access_token系统异常：{str(e)}"
+    def send_mp_template_msg(self, openid, org_name, event_name, recipient_email, registration_status):
+        """发送公众号模板消息"""
+        if not openid:
+            return False, "用户未绑定公众号OpenID（submitted_by_wz_openid为空）"
+
+        # 获取公众号token
+        token_success, token_result = self.get_mp_access_token()
+        if not token_success:
+            return False, token_result
+
+        # 模板数据（字段名请根据实际公众号模板调整）
+        template_data = {
+            "touser": openid,
+            "template_id": MP_TEMPLATE_ID,
+            "url": "",  # 可选：添加回执单查看链接
+            "miniprogram": "",
+            "data": {
+                "thing3": {"value": event_name.strip()},
+                "thing7": {"value": org_name.strip()},
+                "thing14": {"value": recipient_email.strip()},
+                "thing9": {"value": registration_status.strip()},
+            }
+        }
+
+        try:
+            send_url = f"{MP_TEMPLATE_SEND_URL}?access_token={token_result}"
+            response = requests.post(
+                send_url,
+                json=template_data,
+                headers={"Content-Type": "application/json"},
+                timeout=20
+            )
+            response.raise_for_status()
+            result = response.json()
+
+            # 细化错误提示
+            errcode = result.get("errcode")
+            errmsg = result.get("errmsg", "未知错误")
+            rid = result.get("rid", "")
+
+            if errcode == 0:
+                print(f"✅ 公众号模板消息发送成功 | OpenID: {openid} | 赛事: {event_name} | 单位: {org_name}")
+                return True, "公众号模板消息发送成功"
+            elif errcode == 43004:
+                print(
+                    f"❌ 公众号模板消息发送失败 | OpenID: {openid} | 原因: 用户未关注公众号 | rid: {rid} | errcode: {errcode}")
+                return False, f"模板消息发送失败：用户未关注公众号 rid: {rid}（errcode：{errcode}）"
+            elif errcode == 47003:
+                print(f"❌ 公众号模板消息发送失败 | OpenID: {openid} | 原因: 参数为空 | rid: {rid} | errcode: {errcode}")
+                return False, f"模板消息发送失败：参数为空 rid: {rid}（errcode：{errcode}）"
+            else:
+                print(f"❌ 公众号模板消息发送失败 | OpenID: {openid} | 原因: {errmsg} | rid: {rid} | errcode: {errcode}")
+                return False, f"模板消息发送失败：{errmsg} rid: {rid}（errcode：{errcode}）"
+
+        except requests.exceptions.RequestException as e:
+            print(f"❌ 公众号模板消息请求异常 | OpenID: {openid} | 异常: {str(e)}")
+            return False, f"模板消息请求异常：{str(e)}"
+        except Exception as e:
+            print(f"❌ 公众号模板消息系统异常 | OpenID: {openid} | 异常: {str(e)}")
+            return False, f"模板消息系统异常：{str(e)}"
+
+    def send_receipt_email(self, recipient_email, wz_openid, org_name, event_name,
+                           registration_status, files=None):  # 移除 qrcode_image_url 参数
+        """发送邮件 + 推送公众号消息（移除二维码相关逻辑，仅保留docx附件）"""
+        if not recipient_email or "@" not in recipient_email:
+            print(f"❌ 邮件发送失败 | 收件人: {recipient_email} | 原因: 邮箱为空或格式无效")
+            return False, "收件人邮箱为空或格式无效", None
+
+        # 初始化附件列表（仅处理docx文件）
+        attachment_list = []
+
+        # 遍历files列表添加docx附件（原有逻辑保留）
+        if files and isinstance(files, list):
+            for file_path in files:
+                read_success, read_result = self.read_file_to_base64(file_path)
+                if read_success:
+                    file_name = os.path.basename(file_path)
+                    attachment_list.append({
+                        "file_name": file_name,
+                        "content": read_result
+                    })
+                    print(f"ℹ️ DOCX附件已添加 | 收件人: {recipient_email} | 文件名: {file_name}")
+                else:
+                    print(f"⚠️ DOCX附件添加失败 | 收件人: {recipient_email} | 原因: {read_result}")
+
+        # 校验附件数量（企业微信限制≤200个）
+        if len(attachment_list) > 200:
+            print(f"❌ 邮件发送失败 | 收件人: {recipient_email} | 原因: 附件数量超过200个")
+            return False, "附件数量超过200个，无法发送", None
+
+        # ========== 完全删除二维码附件处理逻辑 ==========
+
+        # 无有效附件时提示（可选）
+        if not attachment_list:
+            print(f"⚠️ 邮件发送警告 | 收件人: {recipient_email} | 原因: 无有效附件")
+
+        # 获取企业微信token（原有逻辑保留）
+        token_success, token_result = self.get_wechat_access_token()
+        if not token_success:
+            print(f"❌ 邮件发送失败 | 收件人: {recipient_email} | 原因: {token_result}")
+            return False, token_result, None
+
+        # 邮件内容（移除二维码相关描述）
+        email_content = f"""
+                <div style="font-family: 'Microsoft YaHei', sans-serif; font-size: 14px; line-height: 1.6;">
+                    <p>您好！</p>
+                    <p>您单位(<strong>{org_name}</strong>)参与的【{event_name}】赛事报名信息回执单已生成，</p>
+                    <p>请查收附件中的报名文档，如有疑问请及时联系赛事组委会。</p>
+                    <p>您的报名状态：<strong>{registration_status}</strong></p>
+                    <p>生成时间：{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+                </div>
+            """
+
+        # 邮件请求参数（原有逻辑保留，无二维码附件）
+        request_data = {
+            "to": {"emails": [recipient_email], "userids": []},
+            "cc": {"emails": [], "userids": []},
+            "bcc": {"emails": [], "userids": []},
+            "subject": f"【{event_name}】{org_name} 报名信息回执单（状态：{registration_status}）",
+            "content": email_content,
+            "attachment_list": attachment_list,
+            "enable_id_trans": 1,
+            "content_type": "html"
+        }
+
+        # 后续发送逻辑、公众号推送逻辑完全保留（无改动）
+        try:
+            send_url = f"{WECHAT_EMAIL_SEND_URL}?access_token={token_result}"
+            response = requests.post(
+                send_url,
+                json=request_data,
+                headers={"Content-Type": "application/json"},
+                timeout=20
+            )
+            response.raise_for_status()
+            result = response.json()
+
+            if result.get("errcode") != 0:
+                err_msg = result.get('errmsg', '未知错误')
+                print(
+                    f"❌ 邮件发送失败 | 收件人: {recipient_email} | 原因: {err_msg} | errcode: {result.get('errcode')}")
+                return False, f"邮件发送失败：{err_msg}", None
+
+            print(
+                f"✅ 邮件发送成功 | 收件人: {recipient_email} | 赛事: {event_name} | 单位: {org_name} | 附件数: {len(attachment_list)}")
+
+            mp_push_result = {
+                "recipient_email": recipient_email,
+                "success": False,
+                "message": ""
+            }
+
+            if wz_openid:
+                msg_success, msg_result = self.send_mp_template_msg(
+                    openid=wz_openid,
+                    org_name=org_name,
+                    event_name=event_name,
+                    recipient_email=recipient_email,
+                    registration_status=registration_status
+                )
+                mp_push_result["success"] = msg_success
+                mp_push_result["message"] = msg_result
+            else:
+                mp_push_result["message"] = "未推送公众号：submitted_by_wz_openid为空"
+                print(f"ℹ️ 公众号推送跳过 | 收件人: {recipient_email} | 原因: 无提交人OpenID")
+
+            return True, "邮件发送成功", mp_push_result
+
+        except requests.exceptions.RequestException as e:
+            print(f"❌ 邮件发送请求异常 | 收件人: {recipient_email} | 异常: {str(e)}")
+            return False, f"API请求异常：{str(e)}", None
+        except Exception as e:
+            print(f"❌ 邮件发送系统异常 | 收件人: {recipient_email} | 异常: {str(e)}")
+            return False, f"系统异常：{str(e)}", None
+    def replace_paragraph_keep_style(self, paragraph, text):
+        if not paragraph.runs:
+            paragraph.add_run(text)
+            return
+
+        run = paragraph.runs[0]
+        font_name = run.font.name
+        font_size = run.font.size
+        bold = run.font.bold
+
+        for r in paragraph.runs:
+            r.text = ""
+
+        run = paragraph.runs[0]
+        run.text = text
+        run.font.name = font_name
+        run.font.size = font_size
+        run.font.bold = bold
+
+    # ======================================================
+    # 生成单个组报名表 DOCX
+    # ======================================================
+    def generate_docx(self, registration, group_name, athletes, event_persons,timestamp):
+        doc = Document(self.TEMPLATE_PATH)
+
+        leader = ""
+        coaches = []
+        contact_phone = ""
+
+        for p in event_persons:
+            identity = p["identity"]
+            name = p["person__name"]
+            phone = p["person__phone_number"]
+            if identity == "赛事联系人":
+                contact_phone = phone
+            elif identity == "领队":
+                leader = name
+            elif identity == "教练":
+                if name and name not in coaches:
+                    coaches.append(name)
+
+        coach_text = "   ".join(coaches)
+
+        # 修改信息行
+        for para in doc.paragraphs:
+            if "参赛学校" in para.text:
+                text = f"参赛学校（盖章）：{registration.organization}  组别：{group_name}  联系：{contact_phone}"
+                self.replace_paragraph_keep_style(para, text)
+            if "领  队" in para.text:
+                text = f"领  队：{leader}   教  练：{coach_text}"
+                self.replace_paragraph_keep_style(para, text)
+
+        # 填写运动员（可扩展行，保证最后一行不被覆盖）
+        table = doc.tables[0]
+
+        if len(table.rows) < 3:
+            raise ValueError("模板表格结构不符合预期：需要至少表头、填充行、footer 三行。")
+
+        fill_start_index = 1
+        footer_row_index = len(table.rows) - 1
+        current_fillable = footer_row_index - fill_start_index
+
+        required = len(athletes)
+        if required > current_fillable:
+            rows_to_add = required - current_fillable
+            template_tr = table.rows[footer_row_index - 1]._tr
+            tbl = table._tbl
+            children = list(tbl)
+            footer_tr = table.rows[footer_row_index]._tr
+            footer_index = children.index(footer_tr)
+            for _ in range(rows_to_add):
+                new_tr = deepcopy(template_tr)
+                tbl.insert(footer_index, new_tr)
+
+        # 写入运动员
+        for i, athlete in enumerate(athletes):
+            row_index = i + fill_start_index
+            if row_index >= len(table.rows) - 1:
+                break
+            row = table.rows[row_index]
+            row.cells[0].text = str(i + 1)
+            row.cells[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            row.cells[1].text = athlete.get("name", "") or ""
+            row.cells[2].text = athlete.get("gender", "") or ""
+            row.cells[3].text = athlete.get("id_number", "") or ""
+            row.cells[4].text = athlete.get("student_id", "") or ""
+            row.cells[5].text = ""
+
+        # 清空多余空行
+        total_fillable_after = len(table.rows) - 2
+        if len(athletes) < total_fillable_after:
+            for j in range(len(athletes), total_fillable_after):
+                row = table.rows[j + fill_start_index]
+                for cell in row.cells:
+                    cell.text = ""
+
+        filename = f"{registration.organization}_{group_name}_{registration.id}_{timestamp}.docx"
+        save_path = os.path.join(self.SAVE_DIR, filename)
+        doc.save(save_path)
+        return save_path
+
+    # ======================================================
+    # 封装函数：只传入 registration_id，生成 DOCX 返回文件路径
+    # ======================================================
+    def generate_registration_docs(self, registration_id,timestamp):
+        try:
+            registration = Registration.objects.select_related("event").get(id=registration_id)
+        except Registration.DoesNotExist:
+            raise ValueError(f"报名记录 ID {registration_id} 不存在")
+
+        details = RegistrationDetail.objects.filter(
+            registration=registration
+        ).select_related(
+            "group"
+        ).prefetch_related(
+            "registrationselectitem_set__registrationselectitemathlete_set__person"
+        )
+
+        group_map = defaultdict(dict)
+        for detail in details:
+            group_name = detail.group.group_name if detail.group else "未分组"
+            for select_item in detail.registrationselectitem_set.all():
+                for athlete in select_item.registrationselectitemathlete_set.all():
+                    person = athlete.person
+                    if person.id not in group_map[group_name]:
+                        group_map[group_name][person.id] = {
+                            "name": person.name,
+                            "gender": getattr(person, "gender", ""),
+                            "id_number": getattr(person, "id_number", ""),
+                            "student_id": getattr(person, "student_id", "")
+                        }
+
+        # 获取赛事人员信息
+        event_persons = list(
+            registration.event.eventperson_set.select_related("person").values(
+                "identity",
+                "person__name",
+                "person__phone_number"
+            )
+        )
+
+        # 生成 DOCX
+        generated_files = []
+        for group_name, athlete_dict in group_map.items():
+            athletes = list(athlete_dict.values())
+            path = self.generate_docx(
+                registration,
+                group_name,
+                athletes,
+                event_persons,
+                timestamp
+            )
+            generated_files.append(path)
+
+        return generated_files
+
+    def get_registration_project_athletes_by_group(self, registration_id):
+        """
+        根据报名记录ID，获取该单位下所有报名项目，按组别分开，
+        并返回提交人姓名、单位名称、领队姓名、赛事联系人手机号，以及教练列表
+        返回格式：
+        {
+            "submitted_by": "张三",
+            "organization": "测试单位",
+            "leader": "李四",
+            "contact_phone": "13800138000",
+            "coaches": "张教练  李教练",
+            "groups": [
+                {
+                    "name": "小学组",
+                    "projects": [
+                        {
+                            "name": "田径",
+                            "subitems": [
+                                {
+                                    "name": "400米",
+                                    "athletes": [{运动员}, ...]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+        """
+        try:
+            registration = Registration.objects.select_related("submitted_by", "event").get(id=registration_id)
+        except Registration.DoesNotExist:
+            raise ValueError(f"报名记录 {registration_id} 不存在")
+
+        submitted_by_user = registration.submitted_by  # 关联的UserInfo对象
+        if not submitted_by_user:
+            # 业务兜底：无提交人时赋值为空字符串
+            submitted_wz_openid = ""  # 网站OpenID
+            print(f"警告：报名记录 {registration_id} 无提交人信息")
+        else:
+            # 3. 安全获取两个OpenID（模型中字段允许null/blank，需用or ""兜底）
+            submitted_wz_openid = submitted_by_user.wz_openid or ""  # 网站OpenID
+        event_name=registration.event.event_name
+        submitted_by = ""
+        organization = registration.organization
+        submitted_email=""
+        leader = ""
+        contact_phone = ""
+        coaches_list = []
+
+        # 获取领队、赛事联系人、教练
+        event_persons = EventPerson.objects.filter(reg=registration).select_related("person")
+        for ep in event_persons:
+            if ep.identity == "领队":
+                leader = ep.person.name
+            elif ep.identity == "赛事联系人":
+                contact_phone = ep.person.phone_number
+                submitted_by = ep.person.name
+                print(ep.person)
+                submitted_email=ep.person.email
+
+            elif ep.identity == "教练":
+                if ep.person.name and ep.person.name not in coaches_list:
+                    coaches_list.append(ep.person.name)
+
+        # 查询报名详细信息
+        details = RegistrationDetail.objects.filter(registration=registration).select_related("group", "item")
+
+        # 临时字典存储：组别 -> 项目 -> 子项目 -> 运动员列表
+        tmp_data = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+
+        for detail in details:
+            group_name = detail.group.group_name if detail.group else "未分组"
+            item_name = detail.item.item_name if detail.item else "未选择项目"
+
+            select_items = RegistrationSelectItem.objects.filter(registration=detail).select_related("subitem")
+            for si in select_items:
+                subitem_name = si.subitem.subitem_name if si.subitem else "未选择子项目"
+
+                athletes = getattr(si, "registrationselectitemathlete_set", None)
+                if athletes:
+                    for athlete in athletes.all():
+                        person = athlete.person
+                        tmp_data[group_name][item_name][subitem_name].append({
+                            "name": person.name,
+                            "gender": getattr(person, "gender", ""),
+                            "id_number": getattr(person, "id_number", ""),
+                            "student_id": getattr(person, "student_id", "")
+                        })
+
+        # 转换为列表形式
+        groups_list = []
+        for group_name, projects in tmp_data.items():
+            project_list = []
+            for project_name, subitems in projects.items():
+                subitem_list = []
+                for subitem_name, athletes in subitems.items():
+                    subitem_list.append({
+                        "name": subitem_name,
+                        "athletes": athletes
+                    })
+                project_list.append({
+                    "name": project_name,
+                    "subitems": subitem_list
+                })
+            groups_list.append({
+                "name": group_name,
+                "projects": project_list
+            })
+
+        return {
+            "event_name":event_name,
+            "submitted_by": submitted_by,
+            "submitted_wz_openid":submitted_wz_openid,
+            "organization": organization,
+            "leader": leader,
+            "contact_phone": contact_phone,
+            "coaches": "  ".join(coaches_list),  # 多教练用双空格分隔
+            "groups": groups_list,
+            "submitted_email": submitted_email,
+        }
+
+    # ======================================================
+    # 2️⃣ 生成附件二 docx
+    # ======================================================
+    def generate_attachment2_docx(self, data,registration_id,timestamp):
+        """
+        根据 get_registration_project_athletes_by_group 返回的数据生成附件二报名表
+        表格中教练列使用 data["coaches"] 填充
+        联系电话换行显示
+        """
+        organization = data.get("organization", "")
+        leader = data.get("leader", "")
+        submitted_by = data.get("submitted_by", "")
+        contact_phone = data.get("contact_phone", "")
+        coaches_text = data.get("coaches", "")
+        groups = data.get("groups", [])
+
+        doc = Document(self.TEMPLATE_PATH2)
+
+        # 替换固定段落（核心修改：联系电话换行）
+        for para in doc.paragraphs:
+            original_text = para.text
+            # 处理学校（公章）单独行
+            if "学校（公章）：" in original_text and "领队：" not in original_text:
+                new_text = f"学校（公章）：{organization}"
+                self.replace_paragraph_keep_style(para, new_text)
+            # 处理领队/填表人/联系电话行（联系电话换行）
+            elif "领队：" in original_text and "填表人：" in original_text and "联系电话：" in original_text:
+                # 步骤1：提取模板中「领队+填表人」的原始格式（含所有空格）
+                # 拆分出「联系电话：」前的部分 和 「联系电话：」后的部分
+                before_contact = original_text.split("联系电话：")[0]
+                # 步骤2：替换领队和填表人的测试数据
+                before_contact = before_contact.replace("领队：XXX", f"领队：{leader}") \
+                    .replace("填表人：XXX", f"填表人：{submitted_by}")
+                # 步骤3：拼接换行后的文本（领队+填表人 + 换行 + 联系电话）
+                new_text = f"{before_contact.strip()}\n联系电话： {contact_phone}"
+                # 保留样式替换，换行生效
+                self.replace_paragraph_keep_style(para, new_text)
+
+        if not doc.tables:
+            raise Exception("附件二模板中未找到表格，请检查模板格式")
+        table = doc.tables[0]
+
+        # 构建表格数据
+        table_data = []
+        for group in groups:
+            group_name = group.get("name", "")
+            projects = group.get("projects", [])
+            for project in projects:
+                project_name = project.get("name", "")
+                subitems = project.get("subitems", [])
+                for subitem in subitems:
+                    subitem_name = subitem.get("name", "")
+                    full_project_name = f"{project_name}{subitem_name}" if (project_name and subitem_name) else (
+                            project_name or subitem_name)
+                    athletes = subitem.get("athletes", [])
+                    athlete_names = [athlete.get("name", "") for athlete in athletes if athlete.get("name")]
+                    athlete_text = "  ".join(athlete_names)
+                    table_data.append({
+                        "group": group_name,
+                        "project": full_project_name,
+                        "coach": coaches_text,  # 使用教练姓名
+                        "athlete": athlete_text
+                    })
+
+        # 填充表格
+        header_row_idx = 0
+        existing_data_rows = len(table.rows) - 1
+        need_data_rows = len(table_data)
+        need_add_rows = max(0, need_data_rows - existing_data_rows)
+        for _ in range(need_add_rows):
+            table.add_row()
+
+        for idx, data_row in enumerate(table_data):
+            row_idx = header_row_idx + 1 + idx
+            if row_idx >= len(table.rows):
+                break
+            row = table.rows[row_idx]
+            row.cells[0].text = str(idx + 1)
+            row.cells[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+            row.cells[1].text = data_row["group"]
+            row.cells[2].text = data_row["project"]
+            row.cells[3].text = data_row["coach"]  # 教练列填充
+            row.cells[4].text = data_row["athlete"]
+
+        # 清空多余行
+        for row_idx in range(len(table_data) + 1, len(table.rows)):
+            row = table.rows[row_idx]
+            for cell in row.cells:
+                cell.text = ""
+
+        # 保存文件
+        filename = f"{organization}_{registration_id}_参赛项目报名表_{timestamp}.docx" if organization else "参赛项目报名表.docx"
+        save_path = os.path.join(self.SAVE_DIR, filename)
+        doc.save(save_path)
+        return save_path
+    def get(self, request):
+        user_data = request.user
+        registration_id = request.query_params.get('registration_id')
+        if not registration_id:
+            return Response({"error": "缺少报名id"}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 1. 报名主表
+        try:
+            registration = Registration.objects.select_related('event', 'submitted_by').get(id=registration_id)
+        except Registration.DoesNotExist:
+            return Response({"error": "报名记录不存在"}, status=status.HTTP_404_NOT_FOUND)
+        if registration.event.created_by != user_data:
+            return Response(
+                {"code": 403, "error": "无操作权限，仅该比赛的创建人可执行此操作"},
+            )
+        # 2. 人员规则
+        person_rules = list(EventPersonRule.objects.filter(
+            event=registration.event, is_enabled=True
+        ).values('id', 'required_identity', 'field_type_config', 'limit_count', 'description'))
+
+        # 3. 关联人员(EventPerson)
+        event_persons = list(EventPerson.objects.filter(reg=registration).select_related('person', 'user').values(
+            'id', 'user__nickname', 'person__name', 'person__id_number', 'identity', 'event__event_name',
+            'person__email', 'person__phone_number'
+        ))
+
+        # 4. 预加载：RegistrationDetail → RegistrationSelectItem → RegistrationSelectItemAthlete
+        details_qs = RegistrationDetail.objects.filter(registration=registration).select_related(
+            'event', 'category', 'group', 'item', 'user'
+        ).prefetch_related(
+            Prefetch(
+                'registrationselectitem_set',
+                queryset=RegistrationSelectItem.objects.select_related('subitem').prefetch_related(
+                    Prefetch(
+                        'registrationselectitemathlete_set',
+                        queryset=RegistrationSelectItemAthlete.objects.select_related('person', 'category', 'event')
+                    )
+                ),
+                to_attr='select_items'
+            )
+        )
+
+        # 用于组装返回结构
+        registration_details = []
+        # 关键：收集【每个运动员 → 他报的所有项目(EventItem)】
+        person_item_map = defaultdict(lambda: {'person_items': [], 'group_items': []})
+
+        # ========== 修复1：新增「按报名次数统计」的变量（不去重） ==========
+        personal_project_count = 0  # 个人项目总报名次数（不去重）
+        group_project_count = 0  # 集体项目总报名次数（不去重）
+
+        # 5. 遍历所有队伍/项目/运动员，同时收集计费数据
+        for detail in details_qs:
+            detail_data = {
+                "id": detail.id,
+                "user": detail.user.nickname if detail.user else None,
+                "team_name": detail.team_name,
+                "team_logo": detail.team_logo,
+                "event": detail.event.event_name,
+                "category": detail.category.category_name,
+                "group": detail.group.group_name,
+                "item": detail.item.item_name if detail.item else None,
+                "is_existence": detail.is_existence,
+                "select_items": None  # 初始化改为None，后续替换为对象
+            }
+
+            # 处理select_items：从数组改为对象（取第一个元素，补充子项目限制条件）
+            if detail.select_items:
+                select_item = detail.select_items[0]  # 取第一个select_item（适配原有数据结构）
+                subitem = select_item.subitem
+
+                # ========== 新增：获取项目统计所需基础信息 ==========
+                # 子项目名称
+                subitem_name = subitem.subitem_name if (subitem and subitem.subitem_name) else "未知子项目"
+                # 队伍名（集体项目标识）
+                team_name = detail.team_name or "未知队伍"
+                # 项目名（判断个人/集体）
+                item_name = detail.item.item_name if detail.item else ""
+
+                # 组装select_items对象（包含原有字段 + 子项目限制条件）
+                select_item_data = {
+                    "id": select_item.id,
+                    "subitem": subitem_name if subitem else None,
+                    "audio": select_item.audio,
+                    "audio_name": select_item.audio_name,
+                    "athletes": [],
+                    # 新增：子项目限制条件
+                    "limit_start_time": subitem.limit_start_time.strftime("%Y-%m-%d") if (
+                            subitem and subitem.limit_start_time) else None,
+                    "limit_end_time": subitem.limit_end_time.strftime("%Y-%m-%d") if (
+                            subitem and subitem.limit_end_time) else None,
+                    "limit_num": subitem.limit_num if subitem else None,  # 最大人数限制（-1表示无限制）
+                    "limit_min_num": subitem.limit_min_num if subitem else None,  # 最小人数限制（-1表示无限制）
+                    "limit_gender": subitem.limit_gender if subitem else None,  # 性别限制（男/女/男女）
+                }
+
+                # 处理运动员列表
+                for athlete in select_item.registrationselectitemathlete_set.all():
+                    person = athlete.person
+                    select_item_data['athletes'].append({
+                        "id": athlete.id,
+                        "person_id": person.id,
+                        "name": person.name,
+                        "gender": getattr(person, 'gender', None),
+                        "phone": getattr(person, 'phone_number', None),
+                        "dob": getattr(person, 'dob', None),
+                        "identity": athlete.identity
+                    })
+
+                    # ====================== 修复2：统计报名次数（不去重） ======================
+                    is_personal = any(kw in item_name for kw in self.PERSON_KEYWORDS)
+                    is_group = any(kw in item_name for kw in self.GROUP_KEYWORDS)
+
+                    if is_personal:
+                        personal_project_count += 1  # 每报名1次就+1（不去重）
+                    elif is_group:
+                        group_project_count += 1  # 每报名1次就+1（不去重）
+
+                    # 原有计费数据收集逻辑（保留不变）
+                    item = subitem.item if subitem else detail.item
+                    if item:
+                        item_name_val = item.item_name
+                        if any(k in item_name_val for k in self.PERSON_KEYWORDS):
+                            person_item_map[person]['person_items'].append(item.id)
+                        elif any(k in item_name_val for k in self.GROUP_KEYWORDS):
+                            person_item_map[person]['group_items'].append(item.id)
+
+                # 将select_items设置为组装好的对象
+                detail_data['select_items'] = select_item_data
+
+            registration_details.append(detail_data)
+
+        # 原有计费逻辑（保留不变，但新增「统计实际报名次数」的字段）
+        total_fee = 0
+        person_fee_details = []  # 每个人的费用明细
+        person_real_fee_map = defaultdict(lambda: {
+            "personal_items": [],  # 个人项目名称列表（用于判断首次/重复）
+            "collective_items": [],  # 集体项目名称列表
+            "person_fee": 0,  # 个人项目总费用
+            "group_fee": 0,  # 集体项目总费用
+            # ========== 修复3：新增「实际报名次数」字段 ==========
+            "personal_item_count": 0,  # 个人项目实际报名次数
+            "collective_item_count": 0  # 集体项目实际报名次数
+        })
+        for detail in details_qs:
+            if not detail.select_items:  # 无参赛项目则跳过
+                continue
+            select_item = detail.select_items[0]  # 取第一个select_item（适配原有数据结构）
+            for athlete in select_item.registrationselectitemathlete_set.all():
+                person = athlete.person
+                if not person:  # 无运动员信息则跳过
+                    continue
+                subitem = select_item.subitem
+                item = subitem.item if subitem else detail.item
+                if not item:  # 无项目信息则跳过
+                    continue
+                item_name = item.item_name
+                # 逐条判断：个人项目计费
+                if "个人" in item_name:
+                    personal_items = person_real_fee_map[person]["personal_items"]
+                    if item_name not in personal_items:
+                        person_real_fee_map[person]["person_fee"] += 500
+                        personal_items.append(item_name)
+                    else:
+                        person_real_fee_map[person]["person_fee"] += 300
+                    # ========== 修复4：每计费1次，报名次数+1 ==========
+                    person_real_fee_map[person]["personal_item_count"] += 1
+                # 逐条判断：集体项目计费
+                elif "集体" in item_name:
+                    collective_items = person_real_fee_map[person]["collective_items"]
+                    if item_name not in collective_items:
+                        person_real_fee_map[person]["group_fee"] += 300
+                        collective_items.append(item_name)
+                    else:
+                        person_real_fee_map[person]["group_fee"] += 200
+                    # ========== 修复4：每计费1次，报名次数+1 ==========
+                    person_real_fee_map[person]["collective_item_count"] += 1
+        # 组装每个人的费用明细
+        for person, fee_data in person_real_fee_map.items():
+            p_fee = fee_data["person_fee"]
+            g_fee = fee_data["group_fee"]
+            per_total = p_fee + g_fee
+            total_fee += per_total
+            person_fee_details.append({
+                "person_id": person.id,
+                "name": person.name,
+                # ========== 修复5：使用实际报名次数而非去重后的列表长度 ==========
+                "person_item_count": fee_data["personal_item_count"],  # 原：len(fee_data["personal_items"])
+                "person_fee": p_fee,  # 个人项目费用
+                "group_item_count": fee_data["collective_item_count"],  # 原：len(fee_data["collective_items"])
+                "group_fee": g_fee,  # 集体项目费用
+                "person_total_fee": per_total  # 该人总费用
+            })
+
+        # 统计去重运动员人数（保留不变）
+        unique_athlete_count = RegistrationSelectItemAthlete.objects.filter(
+            reg_item__registration__registration=registration  # 关联到当前报名主表
+        ).values('person').distinct().count()
+
+        # ========== 修复6：返回实际报名次数（不去重） ==========
+        return Response({
+            "code": 2001,
+            "data": {
+                "registration": {
+                    "id": registration.id,
+                    "event": registration.event.event_name,
+                    "submitted_by": registration.submitted_by.nickname,
+                    "organization": registration.organization,
+                    "status": registration.status,
+                    "cost_img": registration.cost_img,
+                    "athlete_count": unique_athlete_count,
+                    # 替换为不去重的实际报名次数
+                    "personal_count": personal_project_count,  # 原：len(personal_projects)
+                    "group_count": group_project_count  # 原：len(group_projects)
+                },
+                "person_rules": person_rules,
+                "event_persons": event_persons,
+                "registration_details": registration_details,
+                "fee": {
+                    "person_fee_details": person_fee_details,
+                    "total_person_fee": sum(p['person_fee'] for p in person_fee_details),
+                    "total_group_fee": sum(p['group_fee'] for p in person_fee_details),
+                    "grand_total": total_fee
+                }
+            }
+        }, status=status.HTTP_200_OK)
+    def put(self, request):
+            registration_id = request.data.get("registration_id")
+            state = request.data.get('status')
+            if not registration_id:
+                return Response({"code": 400, "msg": "请选择报名记录"})
+
+            if not state:
+                return Response({"code": 400, "msg": "请填写要修改的状态"})
+
+            # 校验状态是否为合法值（使用类变量）
+            if state not in self.REGISTRATION_STATUS_CHOICES:
+                return Response({
+                    "code": 400,
+                    "msg": f"状态值不合法，仅支持：{','.join(self.REGISTRATION_STATUS_CHOICES)}"
+                })
+            try:
+                # 2. 事务内修改状态
+                with transaction.atomic():
+                    registration=Registration.objects.filter(id=registration_id).first()
+                    registration.status =state
+                    registration.save()
+                    if state == "已通过":
+                        # 1. 修改报名状态
+                        timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+                        try:
+                            # 原有逻辑：生成其他文档 + 获取核心数据res
+                            files = self.generate_registration_docs(registration_id,timestamp)
+                            res = self.get_registration_project_athletes_by_group(registration_id)
+                            # 新增逻辑：生成附件二，并将路径加入files列表
+                            attachment2_path = self.generate_attachment2_docx(res, registration_id,timestamp)
+                            files.append(attachment2_path)  # 追加附件二路径
+                            recipient_email = res.get("submitted_email", "") # 从请求获取收件人邮箱
+                            wz_openid = res.get("submitted_wz_openid", "")  # 从res获取公众号OpenID
+                            org_name = res.get("organization", "")
+                            event_name = res.get("event_name", "") # 替换为真实赛事名称
+                            registration_status = "已通过"  # 替换为真实报名状态
+                            print("recipient_email:", recipient_email, "wz_openid:", wz_openid,org_name, event_name, registration_status)
+                            email_success, email_msg, mp_push_result = self.send_receipt_email(
+                                recipient_email=recipient_email,
+                                wz_openid=wz_openid,
+                                org_name=org_name,
+                                event_name=event_name,
+                                registration_status=registration_status,
+                                files=files  # 仅传入docx文件列表
+                            )
+
+                            # 返回逻辑保留（无改动）
+                            if email_success:
+                                return Response({
+                                    "code": 2001,
+                                    "msg": "生成成功并发送邮件",
+                                    "files": files,
+                                    "data": res,
+                                    "mp_push_result": mp_push_result
+                                })
+                            else:
+                                return Response({
+                                    "code": 4002,
+                                    "msg": f"生成成功但邮件发送失败：{email_msg}",
+                                    "files": files,
+                                    "data": res
+                                })
+                            # return Response({"code": 2001, "msg": "生成成功", "files": files, "data": res})
+                        except ValueError as e:
+                            return Response({"code": 404, "msg": str(e)})
+                        except Exception as e:
+                            return Response({"code": 500, "msg": str(e)})
+                    return Response({
+                        "code": 2001,
+                        "msg": "修改成功",
+                        "data": {"registration_id": registration_id, "new_status": state}
+                    })
+            except Exception as e:
+            # 4. 异常捕获
+                return Response({"code": 500, "msg": f"修改失败：{str(e)}"})

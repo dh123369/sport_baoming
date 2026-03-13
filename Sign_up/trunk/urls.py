@@ -111,16 +111,16 @@ urlpatterns = [
     #比赛数据汇总
     path('RegistrationSummaryAPI/', views.RegistrationSummaryAPIView.as_view()),
     #根据记录id获取对应报名记录的人员配置信息，报名基础信息，项目列表（以及对应的人员列表），缴费费用，缴费图片
-    path('RegistrationDetailAPI/', views.RegistrationDetailView.as_view()),
+    # path('RegistrationDetailAPI/', views.RegistrationDetailView.as_view()),
     #修改图片（群聊的）
     path('EventImageUpdateAPI/', views.EventImageUpdateAPIView.as_view()),
     #获取用户已报名的记录列表
     path('ExportEventAthletesAPI/', views.ExportEventAthletesAPIView.as_view()),
     #获取秩序册生成pdf
     path('event/pdf/',views.EventPDFView.as_view()),
+    #生产docx文档
+    path('RegistrationDetailAPI/', views.RegistrationDetaiTestlView.as_view()),
 
-    #生成运动员的excel
-    path('athletes/excel/',views.ExportEventAthletesAPIView02.as_view()),
 ]
 
 router = DefaultRouter()

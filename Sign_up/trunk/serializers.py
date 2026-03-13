@@ -718,10 +718,12 @@ class PersonCreateSerializer(serializers.ModelSerializer):
     dob = serializers.CharField(required=True, max_length=128, label='出生日期')
     gender = serializers.CharField(required=True, max_length=16, label='性别')
     identity = serializers.CharField(required=True, max_length=20, label='身份')
+    id_number = serializers.CharField(required=True, max_length=32, label='身份证号')
+    student_id=serializers.CharField(required=True, max_length=32, label='学籍号')
 
     class Meta:
         model = Person
-        fields = ['name', 'dob', 'gender', 'identity', 'id_number', 'phone_number', 'email']
+        fields = ['name', 'dob', 'gender', 'identity', 'id_number', 'phone_number', 'email','student_id']
 
     def validate(self, attrs):
         event = self.context.get('event')
@@ -734,13 +736,15 @@ class PersonCreateSerializer(serializers.ModelSerializer):
         name = attrs.get('name')
         dob = attrs.get('dob')
         gender = attrs.get('gender')
+        id_number = attrs.get('id_number')
 
         # 1. 查询是否存在重复人员
         duplicate_person_qs = Person.objects.filter(
             event=event,
             name=name,
             dob=dob,
-            gender=gender
+            gender=gender,
+            id_number=id_number
         )
         if duplicate_person_qs.exists():
             # 2. 获取第一个重复的人员对象

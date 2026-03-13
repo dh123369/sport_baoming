@@ -54,8 +54,9 @@ class UnionIDMap(BaseModel):
 # 人员表
 class Person(BaseModel):
     name = models.CharField('姓名', max_length=128)
-    id_number = models.CharField('身份证号', max_length=18, blank=True, null=True)
-    phone_number = models.CharField('手机号', max_length=11, blank=True, null=True)
+    id_number = models.CharField('身份证号', max_length=50, blank=True, null=True)
+    student_id=models.CharField('学籍号', max_length=128, blank=True, null=True)
+    phone_number = models.CharField('手机号', max_length=20, blank=True, null=True)
     email = models.CharField('邮箱',max_length=128, blank=True, null=True)
     gender = models.CharField('性别', max_length=16, blank=True, null=True)
     dob = models.CharField('出生日期',max_length=128, blank=True, null=True)
